@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote, urlencode, urlparse, urlunparse
 
 import requests
 
@@ -3228,7 +3228,6 @@ class LanArchiveSyncClient:
         return dict(library)
 
     def master_review(self, kind: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        from urllib.parse import urlencode
         if kind not in {"day", "transcript"}:
             raise ValueError("Unsupported review resource.")
         return self._master_request("GET", f"/api/lan/v1/review/{kind}?" + urlencode(params))
@@ -3258,8 +3257,6 @@ class LanArchiveSyncClient:
         return self._master_request("GET", "/api/lan/v1/info")
 
     def master_activity(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        from urllib.parse import urlencode
-
         value = self._master_request("GET", "/api/lan/v1/activity?" + urlencode({
             key: str(payload.get(key) or "") for key in ("feed_id", "start_date", "end_date")
         }))

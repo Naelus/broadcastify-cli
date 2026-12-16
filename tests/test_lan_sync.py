@@ -47,6 +47,7 @@ from broadcastify_cli.quota import (
     RemoteArchiveRequestLedger,
 )
 from broadcastify_cli.pipeline_sync import PipelineSyncStore
+from broadcastify_cli.storage import AnalysisStore
 from broadcastify_cli.web_app import create_server
 
 
@@ -364,6 +365,13 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
     master, storage = tmp_path / "master", tmp_path / "storage"
     day, feed, fingerprint = date(2026, 7, 13), "90001", "b" * 64
     _retained_transcribed_feed_day(master, feed, day, fingerprint)
+    monkeypatch.setenv("BROADCASTIFY_PRIMARY_URL", "http://127.0.0.1:8765")
+    folder = Path(feed) / day.strftime("%Y%m%d") / "transcripts"
+    source = next((master / folder).glob("*.json"))
+    recording = source.parents[1] / (source.stem + ".mp3")
+    with AnalysisStore(master / "broadcastify-analysis.sqlite3") as store:
+        imported = store.import_transcript(feed, day, source, recording, recording.with_suffix(".manifest.json"))
+        store.save_daily_summary(imported.day_id, "Verified dispatch.", [], "model", "v1", imported.transcript_sha256)
     with PipelineSyncStore(master) as journal:
         journal.record_result(feed, day, fingerprint)
     server = create_lan_node_server(
@@ -374,12 +382,15 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
     thread.start()
     client = LanArchiveSyncClient(
         enabled=True, discovery_enabled=False, role="follower", primary_storage=True,
+        storage_database=storage / "broadcastify-analysis.sqlite3",
         master_url=f"http://127.0.0.1:{server.server_port}",
     )
     try:
         assert client.sync_changes(storage).result_events == 1
-        folder = Path(feed) / day.strftime("%Y%m%d") / "transcripts"
-        source = next((master / folder).glob("*.json"))
+        with AnalysisStore(client.storage_database) as store:
+            replica = store.get_day(feed, day)
+            assert replica["transcript_sha256"] == imported.transcript_sha256
+            assert store.get_latest_daily_summary(replica["id"])["summary"] == "Verified dispatch."
         published = storage / folder / source.name
         previous = published.read_bytes()
         corrected = b"Verified correction.\n"
@@ -395,7 +406,16 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
             patches.setattr(client, "_download_transcript_artifact", offline)
             assert client.sync_changes(storage).failures
             assert published.read_bytes() == previous
+        # The recording arrived before the replacement analysis. It must not
+        # acknowledge the old summary as evidence for the corrected text.
+        assert client.sync_changes(storage).failures
+        with AnalysisStore(master / "broadcastify-analysis.sqlite3") as store:
+            replacement = store.import_transcript(feed, day, source, recording, recording.with_suffix(".manifest.json"))
+            store.save_daily_summary(replacement.day_id, "Corrected dispatch.", [], "model", "v1", replacement.transcript_sha256)
         assert client.sync_changes(storage).result_events == 1
+        with AnalysisStore(client.storage_database) as store:
+            summary = store.get_latest_daily_summary(store.get_day(feed, day)["id"])
+            assert (summary["summary"], summary["transcript_sha256"]) == ("Corrected dispatch.", replacement.transcript_sha256)
         assert published.read_bytes() == source.read_bytes()
         assert published.with_suffix(".txt").read_bytes() == corrected
         assert any(p.read_bytes() == previous for p in published.parents[1].rglob("*.json"))
