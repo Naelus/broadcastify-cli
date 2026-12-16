@@ -37,13 +37,17 @@ RUN apt-get update \
 # The official Whisper image installs under /usr/local. Its ggml libraries
 # have the same names as llama.cpp's but a different ABI. Scope the loader
 # path to this executable and keep the historical configured CLI path valid.
+# Expose the real plugin beside the launcher for backend discovery without
+# putting Whisper's copy of ggml on the web server's library path.
 COPY --from=whisper_runtime /usr/local/bin/whisper-cli /opt/whisper/bin/whisper-cli
 COPY --from=whisper_runtime /usr/local/lib/ /opt/whisper/lib/
 RUN mkdir -p /app/build/bin \
     && printf '%s\n' '#!/bin/sh' \
        'export LD_LIBRARY_PATH="/opt/whisper/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"' \
        'exec /opt/whisper/bin/whisper-cli "$@"' > /app/build/bin/whisper-cli \
-    && chmod 755 /app/build/bin/whisper-cli
+    && chmod 755 /app/build/bin/whisper-cli \
+    && test -f /opt/whisper/lib/libggml-vulkan.so \
+    && ln -s /opt/whisper/lib/libggml-vulkan.so /app/build/bin/libggml-vulkan.so
 
 WORKDIR /opt/radio-archive
 COPY pyproject.toml README.md LICENSE ./
