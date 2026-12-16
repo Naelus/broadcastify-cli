@@ -1,4 +1,4 @@
-"""A single, offline Community-1 slot. The NAS never authors ASR or analysis.
+"""One offline Community-1 worker. The NAS never authors ASR or analysis.
 
 Only the paired processing host can deposit verified, bounded mono FLAC work.
 The isolated worker sees a spool and read-only model cache, not the archive,
@@ -19,6 +19,9 @@ from dataclasses import dataclass
 from typing import Any, BinaryIO
 
 MAX_SECONDS = 3 * 3600
+# Two scheduled two-hour refreshes plus seam overlap. Count the whole
+# in-flight clip, even when part is already processed. No second model.
+MAX_PAIR_SECONDS = 4 * 3600 + 15 * 60
 MAX_BYTES = 320 * 1024 * 1024
 MAX_WAIT = 75 * 60
 ROUTE = "/api/lan/v1/speakers/"
@@ -38,14 +41,14 @@ def _marker(audio: Path) -> Path:
     return audio.parent / "transcripts" / f".{audio.stem}.speaker-job"
 
 
-def pending(audio: Path) -> dict | None:
+def pending(audio: Path, *, include_expired: bool = False) -> dict | None:
     """Keep the offered recording stable across scheduler turns, not the raw downloads."""
     try:
         data = json.loads(_marker(audio).read_bytes())
         stat = audio.stat()
         if (isinstance(data, dict) and data.get("state") == "running"
                 and data["stamp"] == [stat.st_size, stat.st_mtime_ns]
-                and 0 <= time.time() - data["started"] <= MAX_WAIT):
+                and (include_expired or 0 <= time.time() - data["started"] <= MAX_WAIT)):
             return data
     except (OSError, ValueError, TypeError, KeyError):
         pass
@@ -71,6 +74,14 @@ def _verified_result(result: dict, job: dict) -> PreparedSpeakers:
     return PreparedSpeakers(job["audio"], job["offset"], elapsed, turns)
 
 
+def _capacity(status: dict) -> float:
+    if status["state"] == "available":
+        return MAX_SECONDS
+    if status["state"] == "busy":
+        return min(float(status.get("queue_seconds", 0)), MAX_SECONDS)
+    return 0
+
+
 def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | str | None:
     """One short poll or transfer. Never hold a scheduling turn for inference."""
     import requests
@@ -79,7 +90,8 @@ def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | s
     from .transcription import _combined_source_signature, _speech_prefix, stable_file_sha256
 
     marker = _marker(audio)
-    job = pending(audio)
+    # A timed-out job must not be admitted again under a fresh deadline.
+    job = pending(audio, include_expired=True)
     try:
         endpoint = normalize_peer_url(url) + ROUTE
         with requests.Session() as session:
@@ -100,11 +112,12 @@ def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | s
             if job:
                 result = poll(job["sha256"])
                 if result["state"] == "running":
-                    return "pending"
+                    return "pending" if 0 <= time.time() - job["started"] <= MAX_WAIT else None
                 if result["state"] == "complete" and job["audio"] == stable_file_sha256(audio):
                     return _verified_result(result, job)
                 return None
-            if poll("0" * 64)["state"] != "available":
+            capacity = _capacity(poll("0" * 64))
+            if not capacity:
                 return None
             signature = _combined_source_signature(audio)
             if not signature:
@@ -113,7 +126,7 @@ def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | s
             prefix = _speech_prefix(transcript, signature, checker.processing_fingerprint)
             offset = prefix.offset if prefix else 0.0
             end = signature["sources"][-1]
-            if end["combined_start_seconds"] + end["trimmed_duration_seconds"] - offset > MAX_SECONDS:
+            if end["combined_start_seconds"] + end["trimmed_duration_seconds"] - offset > capacity:
                 return None
             with tempfile.TemporaryDirectory(prefix="nas-speakers-") as work:
                 clip = Path(work) / "input.flac"
@@ -133,7 +146,7 @@ def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | s
                 if job["stamp"] != [audio.stat().st_size, audio.stat().st_mtime_ns]:
                     return None
                 result = poll(digest)
-                if result["state"] == "available":
+                if duration <= _capacity(result):
                     with clip.open("rb") as f, session.post(
                         endpoint + digest, data=f, headers={"Content-Type": "audio/flac"},
                         timeout=(3, 15), allow_redirects=False,
@@ -183,12 +196,25 @@ def status(root: Path, digest: str) -> dict[str, Any]:
     if result.is_file() and not result.is_symlink():
         return json.loads(result.read_bytes())
     heartbeat = root / "heartbeat"
-    state = "available"
+    info: dict[str, Any] = {"state": "available", "profile": PROFILE, "sha256": digest}
     if not heartbeat.exists() or time.time() - heartbeat.stat().st_mtime > 45:
-        state = "offline"
-    elif any(root.glob("*.flac")):
-        state = "running" if (root / f"{digest}.flac").exists() else "busy"
-    return {"state": state, "profile": PROFILE, "sha256": digest}
+        info["state"] = "offline"
+    elif clips := list(root.glob("*.flac")):
+        if (root / f"{digest}.flac") in clips:
+            info["state"] = "running"
+        elif len(clips) > 1:
+            info["state"] = "queued"
+        else:
+            info["state"] = "busy"
+            try:
+                active = clips[0]
+                if not active.is_symlink() and 0 <= time.time() - active.stat().st_mtime < MAX_WAIT:
+                    with active.open("rb") as src:
+                        info["queue_seconds"] = MAX_PAIR_SECONDS - _duration(src.read(26))
+            except (OSError, ValueError):
+                # Occupied or changing under us: prefer desktop overflow.
+                pass
+    return info
 
 
 def submit(root: Path, digest: str, stream: BinaryIO, length: int) -> dict[str, Any]:
@@ -198,7 +224,8 @@ def submit(root: Path, digest: str, stream: BinaryIO, length: int) -> dict[str, 
         return {"state": "busy"}
     try:
         current = status(root, digest)
-        if current["state"] != "available":
+        capacity = _capacity(current)
+        if not capacity:
             return current
         with tempfile.TemporaryDirectory(dir=root) as scratch:
             path = Path(scratch) / "upload"
@@ -214,7 +241,8 @@ def submit(root: Path, digest: str, stream: BinaryIO, length: int) -> dict[str, 
             if check.hexdigest() != digest:
                 raise ValueError("Speech clip changed in transit.")
             with path.open("rb") as clip:
-                _duration(clip.read(26))
+                if _duration(clip.read(26)) > capacity:
+                    return {"state": "busy"}
             path.replace(root / f"{digest}.flac")
         return {"state": "running", "profile": PROFILE, "sha256": digest}
     finally:
@@ -282,7 +310,7 @@ def run_worker(root: Path) -> None:
     _optimize_cpu(engine._diarization_pipeline)
     threading.Thread(target=heartbeat, daemon=True).start()
     while True:
-        path = next(root.glob("*.flac"), None)
+        path = min(root.glob("*.flac"), key=lambda p: p.lstat().st_mtime_ns, default=None)
         if path is None:
             time.sleep(2)
             continue

@@ -703,6 +703,7 @@ class LocalTranscriber:
         max_speakers: int | None = None,
         load_asr: bool = True,
         load_models: bool = True,
+        defer_diarization: bool = False,
     ) -> None:
         configure_ffmpeg_runtime()
         self.model_name = model_name
@@ -858,45 +859,6 @@ class LocalTranscriber:
             )
 
         if self.diarize and self.diarization_engine == COMMUNITY_DIARIZATION_ENGINE:
-            try:
-                warnings.filterwarnings(
-                    "ignore",
-                    category=UserWarning,
-                    module=r"pyannote\.audio\.core\.io",
-                )
-                from pyannote.audio import Pipeline
-            except ModuleNotFoundError as exc:
-                raise TranscriptionDependencyError(
-                    "pyannote.audio is missing from the active Python runtime. "
-                    "In the installed app, select a prepared Python environment "
-                    "under Settings → Processing → Optional Python runtime."
-                ) from exc
-
-            token = (
-                huggingface_token
-                or os.getenv("HUGGINGFACE_TOKEN")
-                or os.getenv("HF_TOKEN")
-            )
-            try:
-                self._diarization_pipeline = Pipeline.from_pretrained(
-                    self.DIARIZATION_MODEL, token=token or None
-                )
-            except Exception as exc:
-                if not token:
-                    raise RuntimeError(
-                        "No Hugging Face read token was supplied and no usable cached "
-                        "speaker-label model could be loaded. Add a read token for the "
-                        "first download, then the cached model can run offline."
-                    ) from exc
-                raise
-            if self._diarization_pipeline is None:
-                message = (
-                    "No Hugging Face read token was supplied and no usable cached "
-                    "speaker-label model was found. Add a read token for the first download."
-                    if not token
-                    else "Unable to load the diarization model. Confirm the Hugging Face model terms were accepted."
-                )
-                raise RuntimeError(message)
             requested_diarization_device = (diarization_device or "auto").lower()
             if requested_diarization_device == "auto":
                 requested_diarization_device = "cuda" if cuda_available else "cpu"
@@ -909,13 +871,13 @@ class LocalTranscriber:
                     "CUDA diarization was requested but PyTorch cannot see a CUDA device."
                 )
             self.diarization_device = requested_diarization_device
-            assert torch is not None
-            target = (
-                torch.device(f"cuda:{self.device_index}")
-                if self.diarization_device == "cuda"
-                else torch.device("cpu")
-            )
-            self._diarization_pipeline.to(target)
+            # A verified NAS result needs the same model identity, not another
+            # model in GPU memory. Keep the original fallback for a changed clip.
+            self._deferred_community = defer_diarization
+            if defer_diarization:
+                self._speaker_token = huggingface_token
+            else:
+                self._load_community_pipeline(huggingface_token)
             self.diarization_model = self.DIARIZATION_MODEL
             self.diarization_quality = COMMUNITY_DIARIZATION_QUALITY
         elif self.diarize:
@@ -938,6 +900,56 @@ class LocalTranscriber:
             self.diarization_device = "none"
             self.diarization_model = None
             self.diarization_quality = None
+
+    def _load_community_pipeline(self, huggingface_token: str | None) -> None:
+        torch = self._torch
+        try:
+            warnings.filterwarnings(
+                "ignore",
+                category=UserWarning,
+                module=r"pyannote\.audio\.core\.io",
+            )
+            from pyannote.audio import Pipeline
+        except ModuleNotFoundError as exc:
+            raise TranscriptionDependencyError(
+                "pyannote.audio is missing from the active Python runtime. "
+                "In the installed app, select a prepared Python environment "
+                "under Settings → Processing → Optional Python runtime."
+            ) from exc
+
+        token = (
+            huggingface_token
+            or os.getenv("HUGGINGFACE_TOKEN")
+            or os.getenv("HF_TOKEN")
+        )
+        try:
+            pipeline = Pipeline.from_pretrained(
+                self.DIARIZATION_MODEL, token=token or None
+            )
+        except Exception as exc:
+            if not token:
+                raise RuntimeError(
+                    "No Hugging Face read token was supplied and no usable cached "
+                    "speaker-label model could be loaded. Add a read token for the "
+                    "first download, then the cached model can run offline."
+                ) from exc
+            raise
+        if pipeline is None:
+            message = (
+                "No Hugging Face read token was supplied and no usable cached "
+                "speaker-label model was found. Add a read token for the first download."
+                if not token
+                else "Unable to load the diarization model. Confirm the Hugging Face model terms were accepted."
+            )
+            raise RuntimeError(message)
+        assert torch is not None
+        target = (
+            torch.device(f"cuda:{self.device_index}")
+            if self.diarization_device == "cuda"
+            else torch.device("cpu")
+        )
+        pipeline.to(target)
+        self._diarization_pipeline = pipeline
 
     def transcribe_files(
         self,
@@ -1612,6 +1624,10 @@ class LocalTranscriber:
                 # is reused.
                 pass
             return turns
+        if getattr(self, "_deferred_community", False):
+            self._load_community_pipeline(self._speaker_token)
+            self._speaker_token = None
+            self._deferred_community = False
         if self._diarization_pipeline is None:
             return []
 

@@ -70,7 +70,7 @@ def test_growing_recording_keeps_evidence_and_labels_only_the_changed_tail(tmp_p
     assert calls[-1] == 900 and "message1" not in json.loads(transcript.read_bytes())["text"]
 
 
-def test_single_nas_slot_preserves_download_turns_and_rejects_wrong_results(tmp_path: Path, monkeypatch) -> None:
+def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: Path, monkeypatch) -> None:
     spool = tmp_path / "spool"
     spool.mkdir()
     (spool / "heartbeat").touch()
@@ -97,9 +97,21 @@ def test_single_nas_slot_preserves_download_turns_and_rejects_wrong_results(tmp_
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
         [clip] = list(spool.glob("*.flac"))
+        second = tmp_path / "second"
+        second.mkdir()
+        queued = recording(second, 2)
+        monkeypatch.setattr(nas_speech, "MAX_PAIR_SECONDS", 899)
+        assert nas_speech.offer(queued, checker, url, "test") is None
+        monkeypatch.setattr(nas_speech, "MAX_PAIR_SECONDS", 900)
+        assert nas_speech.offer(queued, checker, url, "test") == "pending"
+        assert nas_speech.offer(queued, checker, url, "test") == "pending"
         overflow = tmp_path / "overflow"
         overflow.mkdir()
-        assert nas_speech.offer(recording(overflow, 1), checker, url, "test") is None
+        assert nas_speech.offer(recording(overflow, 3), checker, url, "test") is None
+        assert len(list(spool.glob("*.flac"))) == 2
+        with monkeypatch.context() as expired:
+            expired.setattr(nas_speech, "MAX_WAIT", 0)
+            assert nas_speech.offer(queued, checker, url, "test") is None
         result = dict(state="complete", profile=nas_speech.PROFILE, sha256="f"*64,
                       duration=300, elapsed=50, turns=[dict(start=1, end=2, speaker="SPEAKER_01")])
         clip.with_suffix(".json").write_text(json.dumps(result), encoding="utf-8")

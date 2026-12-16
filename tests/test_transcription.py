@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from broadcastify_cli.asr import AsrResult, AsrSegment, WindowsMlWhisperAsr
+from broadcastify_cli.nas_speech import PreparedSpeakers
 from broadcastify_cli.portable_diarization import PortableSpeakerTurn
 from broadcastify_cli.qwen_asr import SherpaQwen3Asr
 from broadcastify_cli.transcription import (
@@ -70,6 +71,37 @@ def test_diarization_reuses_cached_model_without_huggingface_token(monkeypatch) 
         "token": None,
         "target": "cpu",
     }
+
+
+def test_verified_labels_work_without_local_model_but_cannot_follow_changed_audio(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("No local speaker model")
+
+    _fake_diarization_modules(monkeypatch, unavailable)
+    transcriber = LocalTranscriber(
+        asr_engine="faster-whisper", device="cpu", load_asr=False,
+        diarize=True, min_speakers=2, max_speakers=8, defer_diarization=True,
+        huggingface_token="fixture",
+    )
+    segment = SimpleNamespace(text="dispatch", words=[SimpleNamespace(
+        start=0.3, end=0.7, word="dispatch",
+    )])
+    transcriber._asr = SimpleNamespace(
+        transcribe=lambda *a, **kw: ([segment], SimpleNamespace(duration=1.0))
+    )
+    clip = tmp_path / "clip.flac"
+    clip.write_bytes(b"original")
+    labels = PreparedSpeakers(stable_file_sha256(clip), 0, 2, [SpeakerTurn(0, 1, "SPEAKER_01")])
+    path = transcriber.transcribe_file(clip, prepared=labels)
+    original = path.read_bytes()
+    assert json.loads(original)["words"][0]["speaker"] == "SPEAKER_01"
+
+    clip.write_bytes(b"correction")
+    with pytest.raises(RuntimeError, match="No local speaker model"):
+        transcriber.transcribe_file(clip, prepared=labels)
+    assert path.read_bytes() == original
 
 
 def test_speaker_uses_largest_overlap_not_first_overlap() -> None:

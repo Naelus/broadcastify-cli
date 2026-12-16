@@ -575,7 +575,7 @@ class JobRunner:
             }
             cache_checker = LocalTranscriber(**transcription_options, load_models=False)
 
-        def inference_transcriber() -> LocalTranscriber:
+        def inference_transcriber(*, prepared_speakers: bool) -> LocalTranscriber:
             nonlocal transcriber
             if transcriber is not None:
                 return transcriber
@@ -588,7 +588,9 @@ class JobRunner:
                 }
             )
             with measure("audio_setup"):
-                transcriber = LocalTranscriber(**transcription_options)
+                transcriber = LocalTranscriber(
+                    **transcription_options, defer_diarization=prepared_speakers,
+                )
             self.emit(
                 {
                     "type": "log",
@@ -827,7 +829,9 @@ class JobRunner:
                             self.emit({"type": "log", "stage": "lan_processing", "message":
                                        f"Windows handling speaker overflow for {day_label}."})
                     processing_days_started += 1
-                    transcriber = inference_transcriber()
+                    transcriber = inference_transcriber(
+                        prepared_speakers=isinstance(prepared, nas_speech.PreparedSpeakers),
+                    )
                     self.emit(
                         {
                             "type": "stage",

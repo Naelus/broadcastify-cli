@@ -223,10 +223,17 @@ Live model tensors and retained speaker results remain valid.
   and context overlap protect the join; speaker IDs in separate inference
   windows are local labels, not evidence of shared identity. A legacy day
   needs one successful refresh to establish the prefix proof.
-- Scheduled Community-1 jobs (two to eight speakers) may offer a bounded
-  clip to one isolated NAS worker. Unavailable, occupied, expired or invalid
-  work goes to Windows. Manual processing stays local. The NAS never supplies
-  replacement words. Keep the desktop scheduler running.
+- Scheduled Community-1 jobs (two to eight speakers) may offer a clip of
+  up to three hours to one isolated NAS CPU worker. One more clip can wait
+  in arrival order if both total at most four hours and fifteen minutes,
+  including overlap. This covers two regular refreshes without starting a
+  second model. Downloads do not wait for either result. Extra work, a stale
+  heartbeat, an invalid result, or a wait past 75 minutes falls back to
+  Windows. A retry cannot reset a running clip's deadline.
+- Windows verifies the recording, model profile and time range before using
+  NAS speaker turns. It loads the local speaker model only if needed on that
+  path. Windows still transcribes, analyzes and handles manual jobs. Keep
+  the desktop scheduler running. The NAS never supplies replacement words.
 - A managed CUDA install retains its checksum-verified download cache and
   partial environment after cancellation; an exclusive lock prevents two app
   processes from mutating it, and only a verified profile is atomically

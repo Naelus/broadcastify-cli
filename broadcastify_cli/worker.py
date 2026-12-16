@@ -494,7 +494,9 @@ def coordinated_activity_status(
             remote = LanArchiveSyncClient(enabled=True, sync_key=client.sync_key,
                                           connect_timeout=.7, read_timeout=1)._peer_info(normalize_peer_url(primary))
             sync = remote["reconciliation"]
-            slot = {"available": "ready", "busy": "working"}.get(remote["speaker_slot"], "offline")
+            slot = {"available": "ready", "busy": "working", "queued": "working + 1 queued"}.get(
+                remote["speaker_slot"], "offline"
+            )
             state = ("sync disabled" if not sync["enabled"] else "retry pending" if sync.get("failures")
                      else "syncing" if sync["running"] else "connected")
             status["storage_status"] = (f"Primary NAS: {state} · Speaker worker: {slot}"
