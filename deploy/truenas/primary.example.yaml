@@ -35,6 +35,7 @@ services:
     environment:
       BROADCASTIFY_SPEAKER_SPOOL: /spool
       HOME: /tmp
+      USER: radio
       PYTHONPATH: /opt/accuracy
       HF_HOME: /models
       HF_HUB_OFFLINE: "1"
