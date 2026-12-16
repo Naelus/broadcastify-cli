@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -202,12 +203,13 @@ def normalize_peer_urls(
 def configured_peer_urls(
     request_values: str | Sequence[str] | None = None,
 ) -> tuple[str, ...]:
+    primary = normalize_peer_urls([os.getenv("BROADCASTIFY_PRIMARY_URL", "")], strict=False)
     requested = normalize_peer_urls(request_values)
     environment = normalize_peer_urls(
         os.getenv("BROADCASTIFY_LAN_PEERS"),
         strict=True,
     )
-    return tuple(dict.fromkeys((*requested, *environment)))[:MAX_LAN_PEERS]
+    return tuple(dict.fromkeys((*primary, *requested, *environment)))[:MAX_LAN_PEERS]
 
 
 @dataclass(frozen=True)
@@ -1818,6 +1820,20 @@ class LanArchiveCatalog:
                         day_dir / block.filename
                         for block in self.inventory(feed_id, archive_date)
                     ]
+                    signature = payload.get("source_signature")
+                    if (isinstance(signature, dict) and isinstance(signature.get("sources"), list)
+                            and 0 < len(signature["sources"]) < len(source_files)):
+                        # The acquisition lane may already have appended blocks
+                        # during speaker inference. Publish a verified prefix
+                        # without claiming the newer blocks were transcribed.
+                        recorded = signature["sources"]
+                        if (signature.get("combined_file") != audio_filename or not all(
+                            isinstance(row, dict) and row.get("source_file") == source.name
+                            and row.get("source_sha256") == self.hashes.sha256(source)
+                            for row, source in zip(recorded, source_files)
+                        )):
+                            continue
+                        source_files = source_files[:len(recorded)]
                     if (
                         manifest_path.is_symlink()
                         or not manifest_path.is_file()
@@ -2246,6 +2262,45 @@ class LanDiscoveryResponder:
                 continue
 
 
+def _publish_storage_revision(
+    day: Path, revision: Path, artifacts: Sequence[TranscriptArtifact], hashes: ArchiveHashCache,
+) -> None:
+    """Retain the displaced generation, then commit the new JSON last.
+
+    Replaying the durable journal after a crash repairs a partial promotion.
+    Every previous byte stays on this filesystem, without copying large MP3s.
+    """
+    saved = revision.parent / "retained"
+    saved.mkdir(exist_ok=True)
+    if saved.is_symlink() or saved.resolve() != saved:
+        raise LanSyncError("Unsafe storage history directory.")
+    changes: list[tuple[Path, Path]] = []
+    for item in sorted(artifacts, key=lambda value: value.kind == "json"):
+        relative = Path(item.filename)
+        if item.kind in ("json", "text"):
+            relative = Path("transcripts") / relative
+        target = day / relative
+        if target.resolve() != target or target.is_symlink():
+            raise LanSyncError("Unsafe primary storage target.")
+        if target.exists():
+            previous = hashes.sha256(target)
+            if previous == item.sha256:
+                continue
+            backup = saved / f"{previous}-{target.name}"
+            if not backup.exists():
+                os.link(target, backup)
+            if backup.is_symlink() or hashes.sha256(backup) != previous:
+                raise LanSyncError("Could not verify the previous storage revision.")
+        changes.append((revision / relative, target))
+    for source, target in changes:
+        link = target.with_name(f".{uuid.uuid4().hex}.publish")
+        os.link(source, link)
+        try:
+            os.replace(link, target)
+        finally:
+            link.unlink(missing_ok=True)
+
+
 class LanArchiveSyncClient:
     """Copy blocks and coordinate one upstream downloader across LAN peers."""
 
@@ -2268,6 +2323,8 @@ class LanArchiveSyncClient:
         queue_consumer_grace: float = 3.0,
         role: str = "master",
         master_url: str = "",
+        primary_storage: bool = False,
+        storage_database: Path | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.enabled = bool(enabled)
@@ -2283,6 +2340,11 @@ class LanArchiveSyncClient:
             self.master_url = (
                 normalize_peer_url(configured_master) if configured_master else ""
             )
+        if primary_storage and (self.role != "follower" or not self.master_url):
+            raise ValueError("Primary storage requires a single configured processing master.")
+        self.primary_storage = primary_storage
+        self.storage_database = storage_database if primary_storage else None
+        self._publication_lock = threading.Lock()
         self.connect_timeout = max(0.1, float(connect_timeout))
         self.read_timeout = max(1.0, float(read_timeout))
         self.hashes = ArchiveHashCache()
@@ -2446,7 +2508,7 @@ class LanArchiveSyncClient:
                 seeds.extend(discover_lan_peers())
             except OSError as exc:
                 failures.append(f"LAN discovery: {exc}")
-        queue = list(dict.fromkeys(seeds))[:MAX_LAN_PEERS]
+        queue = [self.master_url] if self.primary_storage else list(dict.fromkeys(seeds))[:MAX_LAN_PEERS]
         considered: list[str] = []
         reachable: list[str] = []
         reached = 0
@@ -2469,7 +2531,7 @@ class LanArchiveSyncClient:
                     candidates.setdefault(block.filename, []).append((peer, block))
                 if complete:
                     completion_manifests.append((peer, completion_blocks))
-                for advertised in advertised_peers:
+                for advertised in (() if self.primary_storage else advertised_peers):
                     if (
                         advertised not in considered
                         and advertised not in queue
@@ -2685,7 +2747,7 @@ class LanArchiveSyncClient:
                 seeds.extend(discover_lan_peers())
             except OSError as exc:
                 failures.append(f"LAN discovery: {exc}")
-        queue = list(dict.fromkeys(seeds))[:MAX_LAN_PEERS]
+        queue = [self.master_url] if self.primary_storage else list(dict.fromkeys(seeds))[:MAX_LAN_PEERS]
         considered: list[str] = []
         reachable: list[str] = []
         candidates: dict[
@@ -2709,7 +2771,7 @@ class LanArchiveSyncClient:
                         (artifact.kind, artifact.filename),
                         [],
                     ).append((peer, artifact))
-                for advertised in advertised_peers:
+                for advertised in (() if self.primary_storage else advertised_peers):
                     if (
                         advertised not in considered
                         and advertised not in queue
@@ -2791,6 +2853,17 @@ class LanArchiveSyncClient:
 
         target_roots: dict[tuple[str, str], Path] = {}
         for group, artifacts in grouped.items():
+            if self.primary_storage:
+                # Keep versions isolated even if a corrected transcript reuses
+                # the same audio and model. Do not expose a partial download.
+                version = hashlib.sha256("".join(sorted(a.sha256 for a in artifacts)).encode()).hexdigest()
+                versions = day_dir / ".storage-versions"
+                for folder in (versions, versions / version, versions / version / "transcripts"):
+                    folder.mkdir(exist_ok=True)
+                    if folder.is_symlink() or folder.resolve() != folder:
+                        raise LanSyncError("Unsafe storage revision directory.")
+                target_roots[group] = versions / version
+                continue
             canonical_conflict = False
             for artifact in artifacts:
                 target = target_for(day_dir, artifact)
@@ -2861,6 +2934,10 @@ class LanArchiveSyncClient:
                     f"{expected.filename}: a local symbolic link uses this name."
                 )
                 continue
+            if self.primary_storage and not target.exists():
+                existing = target_for(day_dir, expected)
+                if matches(existing, expected):
+                    os.link(existing, target)
             if target.exists():
                 try:
                     if matches(target, expected):
@@ -2896,6 +2973,19 @@ class LanArchiveSyncClient:
             enabled=True,
             queue_enabled=False,
         )
+        if self.primary_storage and not failures:
+            with self._publication_lock:
+                for group, artifacts in grouped.items():
+                    revision = target_roots[group]
+                    checked = local_catalog._transcript_inventory_from_root(
+                        day_dir, revision, revision / "transcripts", feed_id,
+                        archive_date, fingerprint, expected_audio_hash=group[1],
+                    )
+                    if not checked or {(a.filename, a.sha256) for a in checked} != {
+                        (a.filename, a.sha256) for a in artifacts
+                    }:
+                        raise LanSyncError("Storage revision is incomplete or no longer matches its sources.")
+                    _publish_storage_revision(day_dir, revision, checked, self.hashes)
         verified = local_catalog.transcript_inventory(
             feed_id,
             archive_date,
@@ -3363,6 +3453,22 @@ class LanArchiveSyncClient:
                                 raise LanSyncError(
                                     "The changed master result is not available yet."
                                 )
+                            if self.storage_database:
+                                from .day_replica import receive_day
+                                for transcript in result.transcripts:
+                                    if transcript.stem != f"combined_{feed_id}_{archive_date:%Y%m%d}":
+                                        continue
+                                    analysis = self._master_request(
+                                        "GET", "/api/lan/v1/review/archive?" + urlencode(
+                                            {"feed_id": feed_id, "date": archive_date.isoformat()}
+                                        ),
+                                    ).get("day")
+                                    if analysis is not None:
+                                        try:
+                                            receive_day(self.storage_database, feed_id, archive_date,
+                                                        transcript, analysis)
+                                        except (KeyError, TypeError, sqlite3.Error) as exc:
+                                            raise LanSyncError("Unable to import the matching day analysis.") from exc
                             result_events += 1
                             transcript_artifacts_copied += result.artifacts_copied
                             bytes_copied += result.bytes_copied
@@ -4249,6 +4355,8 @@ class LanArchiveSyncClient:
             raise LanSyncError("The peer returned an invalid node identity.")
         return {
             "node_id": node_id,
+            "primary_storage": payload.get("primary_storage") is True,
+            "speaker_slot": str(payload.get("speaker_slot") or ""),
             "sharing": bool(payload.get("sharing")),
             "acquisition_queue_available": bool(
                 payload.get("acquisition_queue_available")

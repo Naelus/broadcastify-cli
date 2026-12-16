@@ -210,6 +210,23 @@ Live model tensors and retained speaker results remain valid.
   results; that pass never admits a provider request. Non-secret transfer
   status remains available on the trusted-LAN info surface.
 - Native settings are atomically written; activity/crash logs append.
+- A paired **primary NAS archive** is opt-in. Windows owns scheduling, quota,
+  transcription and analysis. It retains a local working copy and gives the
+  configured private URL priority for source recovery. The NAS pulls only
+  changed days, verifies the files, retains displaced generations under
+  `.storage-versions`, and publishes the accepted recording and transcript.
+  Completed day analysis follows by content hash. A failed copy stays in the
+  journal; an enabled setting alone is not a storage receipt. No automatic
+  cache eviction is supported. Do not put an active SQLite database on SMB.
+- Growing recordings reuse timed words and turns only across a verified
+  prefix of the same source bytes, timeline and model settings. A quiet seam
+  and context overlap protect the join; speaker IDs in separate inference
+  windows are local labels, not evidence of shared identity. A legacy day
+  needs one successful refresh to establish the prefix proof.
+- Scheduled Community-1 jobs (two to eight speakers) may offer a bounded
+  clip to one isolated NAS worker. Unavailable, occupied, expired or invalid
+  work goes to Windows. Manual processing stays local. The NAS never supplies
+  replacement words. Keep the desktop scheduler running.
 - A managed CUDA install retains its checksum-verified download cache and
   partial environment after cancellation; an exclusive lock prevents two app
   processes from mutating it, and only a verified profile is atomically

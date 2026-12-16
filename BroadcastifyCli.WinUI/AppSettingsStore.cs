@@ -35,6 +35,8 @@ internal sealed record DesktopSettings
     public bool LanSyncEnabled { get; init; }
     public bool LanDiscoveryEnabled { get; init; }
     public string LanPeerUrls { get; init; } = "";
+    public string PrimaryStorageUrl { get; init; } = "";
+    public bool NasSpeakerEnabled { get; init; }
     public bool LanShareEnabled { get; init; } = true;
     public int LanSharePort { get; init; } = 8766;
     public string LastAreaProfileName { get; init; } = "";

@@ -1490,6 +1490,10 @@ internal sealed partial class WorkerClient
         startInfo.Environment["PYTHONUTF8"] = "1";
         startInfo.Environment["BROADCASTIFY_DESKTOP_MASTER"] = "true";
         startInfo.Environment["BROADCASTIFY_LAN_ROLE"] = "master";
+        var storage = AppSettingsStore.Load();
+        startInfo.Environment["BROADCASTIFY_PRIMARY_URL"] = storage.PrimaryStorageUrl.Trim();
+        startInfo.Environment["BROADCASTIFY_NAS_SPEAKERS"] =
+            storage.NasSpeakerEnabled ? "true" : "false";
         var configuredLanNodePort = coordinatorPort ?? Volatile.Read(ref _lanNodePort);
         if (configuredLanNodePort is < 1024 or > 65535)
         {

@@ -291,6 +291,13 @@ def create_lan_node_server(
                 day = _date_value(str((query.get("date") or [""])[0]))
                 if kind == "day":
                     value = _day_payload(library, feed, day)
+                elif kind == "archive":
+                    from .day_replica import export_day
+                    primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
+                    if not primary or urlparse(normalize_peer_url(primary)).hostname != self.client_address[0]:
+                        raise FileNotFoundError
+                    with AnalysisStore(relay_database_path) as store:
+                        value = {"day": export_day(store, feed, day)}
                 elif kind == "transcript":
                     value = _transcript_payload(library, feed, day,
                         max(0, int((query.get("offset") or [0])[0])),

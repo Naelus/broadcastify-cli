@@ -46,6 +46,7 @@ from .area_watch import (
 )
 from .audio import select_incident_evidence_window
 from .credential_store import CredentialStoreError, EncryptedCredentialStore
+from . import nas_speech
 from .lan_sync import (
     LAN_PROTOCOL,
     LanArchiveCatalog,
@@ -2177,11 +2178,13 @@ def _local_day_state(
 def _day_payload(state: WebAppState, feed_id: str, archive_date: date) -> dict[str, Any]:
     day_state = _local_day_state(state, feed_id, archive_date)
     summary = ""
+    audio_sha256 = ""
     incidents: list[dict[str, Any]] = []
     if day_state["has_searchable_analysis"]:
         with AnalysisStore(state.database_path) as store:
             stored_day = store.get_day(feed_id, archive_date)
             if stored_day is not None:
+                audio_sha256 = str(stored_day["audio_sha256"] or "")
                 stored_summary = store.get_latest_daily_summary(
                     int(stored_day["id"])
                 )
@@ -2207,11 +2210,14 @@ def _day_payload(state: WebAppState, feed_id: str, archive_date: date) -> dict[s
                             prompt_version=PROMPT_VERSION,
                         )
                     ]
+    audio_url = _media_url(state, day_state.get("combined_path")) if day_state["has_imported_transcript"] else ""
+    if audio_url and re.fullmatch("[0-9a-f]{64}", audio_sha256):
+        audio_url += "&sha256=" + audio_sha256
     return {
         "state": day_state,
         "summary": summary,
         "incidents": incidents,
-        "audio_url": _media_url(state, day_state.get("combined_path")) if day_state["has_imported_transcript"] else "",
+        "audio_url": audio_url,
     }
 
 
@@ -2348,6 +2354,10 @@ def create_server(
         master_url=str(
             readiness_values.get("BROADCASTIFY_LAN_MASTER_URL") or ""
         ),
+        primary_storage=_environment_flag(
+            readiness_values, "BROADCASTIFY_PRIMARY_STORAGE", default=False,
+        ),
+        storage_database=database,
     )
     lan_reconciler = LanArchiveReconciler(
         root,
@@ -2416,6 +2426,9 @@ def create_server(
         def do_POST(self) -> None:  # noqa: N802
             try:
                 parsed = urlparse(self.path)
+                if parsed.path.startswith(nas_speech.ROUTE):
+                    self._speaker_request(parsed.path, upload=True)
+                    return
                 if parsed.path.startswith("/api/lan/v1/acquisition/"):
                     self._require_lan_access()
                     self._post_lan_acquisition(parsed.path)
@@ -2443,6 +2456,9 @@ def create_server(
 
         def _get(self) -> None:
             parsed = urlparse(self.path)
+            if parsed.path.startswith(nas_speech.ROUTE):
+                self._speaker_request(parsed.path, upload=False)
+                return
             if parsed.path.startswith("/preview/"):
                 key = parsed.path.removeprefix("/preview/").strip("/")
                 if key not in previews:
@@ -2474,6 +2490,10 @@ def create_server(
             if parsed.path == "/api/lan/v1/info":
                 self._require_lan_access()
                 info = state.lan_catalog.info()
+                info["primary_storage"] = bool(state.master_client and state.master_client.primary_storage)
+                spool = readiness_values.get("BROADCASTIFY_SPEAKER_SPOOL")
+                if info["primary_storage"] and spool:
+                    info["speaker_slot"] = nas_speech.status(Path(spool), "0" * 64)["state"]
                 info["scheduler"] = state.scheduler.status()
                 info["reconciliation"] = state.lan_reconciler.status()
                 self._json(HTTPStatus.OK, info)
@@ -3134,8 +3154,17 @@ def create_server(
             if parsed.path == "/master-media":
                 if state.master_client is None:
                     raise WebRequestError(HTTPStatus.NOT_FOUND, "No processing master configured.")
+                relative = str((query.get("path") or [""])[0])
+                expected = str((query.get("sha256") or [""])[0])
+                if (state.master_client.primary_storage and re.fullmatch("[a-f0-9]{64}", expected)
+                        and re.fullmatch(r"[0-9]+/[0-9]{8}/combined_[0-9]+_[0-9]{8}\.mp3", relative)):
+                    path = state.output_dir / relative
+                    if (path.resolve() == path and path.is_file()
+                            and state.lan_catalog.hashes.sha256(path) == expected):
+                        self._media(path)
+                        return
                 with state.master_client.open_master_media(
-                    str((query.get("path") or [""])[0]), self.headers.get("Range", ""),
+                    relative, self.headers.get("Range", ""),
                 ) as response:
                     self.send_response(response.status_code)
                     for name in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
@@ -3592,6 +3621,33 @@ def create_server(
             }
             if origin and origin not in expected_origins:
                 raise WebRequestError(HTTPStatus.FORBIDDEN, "Cross-origin local actions are blocked.")
+
+        def _speaker_request(self, path: str, *, upload: bool) -> None:
+            self._require_lan_access()
+            configured = readiness_values.get("BROADCASTIFY_SPEAKER_SPOOL")
+            client = state.master_client
+            if (not configured or not client or not client.primary_storage
+                    or self.client_address[0] != urlparse(client.master_url).hostname
+                    or any(key in self.headers for key in (
+                        "Origin", "Forwarded", "X-Forwarded-For", "CF-Connecting-IP",
+                        "Transfer-Encoding",
+                    ))):
+                raise WebRequestError(HTTPStatus.FORBIDDEN, "Direct paired-host access required.")
+            spool = Path(configured).resolve(strict=True)
+            digest = path.removeprefix(nas_speech.ROUTE)
+            try:
+                if upload:
+                    if self.headers.get("Content-Type") != "audio/flac":
+                        raise ValueError("Expected a bounded FLAC clip.")
+                    self.connection.settimeout(15)
+                    result = nas_speech.submit(
+                        spool, digest, self.rfile, int(self.headers.get("Content-Length", "0"))
+                    )
+                else:
+                    result = nas_speech.status(spool, digest)
+            except ValueError:
+                raise WebRequestError(HTTPStatus.BAD_REQUEST, "Invalid speech request.") from None
+            self._json(HTTPStatus.OK, result)
 
         def _require_lan_access(self) -> None:
             if not state.lan_catalog.enabled:

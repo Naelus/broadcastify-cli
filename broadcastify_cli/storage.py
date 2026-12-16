@@ -1131,29 +1131,34 @@ class AnalysisStore:
                 )
             connection.execute("DELETE FROM incidents WHERE day_id=?", (day_id,))
             connection.execute("DELETE FROM daily_summaries WHERE day_id=?", (day_id,))
-            connection.execute("DELETE FROM transcript_segments WHERE day_id=?", (day_id,))
-            connection.execute("DELETE FROM passages WHERE day_id=?", (day_id,))
-            connection.execute("DELETE FROM embeddings WHERE entity_type='passage' AND entity_id NOT IN (SELECT id FROM passages)")
-
+            # Keep the exact prefix (including its citation IDs and FTS rows).
+            # A correction or a newly filled gap invalidates the suffix only.
+            before = connection.execute(
+                "SELECT segment_index,start_seconds,end_seconds,speaker,text FROM "
+                "transcript_segments WHERE day_id=? ORDER BY segment_index", (day_id,)
+            ).fetchall()
+            incoming = []
             for index, segment in enumerate(segments):
                 text = str(segment.get("text") or "").strip()
                 if not text:
                     continue
+                incoming.append((index, float(segment.get("start", 0.0)),
+                                 float(segment.get("end", segment.get("start", 0.0))),
+                                 segment.get("speaker"), text))
+            keep = 0
+            for old, new in zip(before, incoming):
+                if tuple(old) != new:
+                    break
+                keep += 1
+            if keep < len(before):
                 connection.execute(
-                    """
-                    INSERT INTO transcript_segments(
-                        day_id, segment_index, start_seconds, end_seconds, speaker, text
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        day_id,
-                        index,
-                        float(segment.get("start", 0.0)),
-                        float(segment.get("end", segment.get("start", 0.0))),
-                        segment.get("speaker"),
-                        text,
-                    ),
+                    "DELETE FROM transcript_segments WHERE day_id=? AND segment_index>=?",
+                    (day_id, before[keep]["segment_index"]),
                 )
+            connection.executemany(
+                "INSERT INTO transcript_segments(day_id,segment_index,start_seconds,end_seconds,speaker,text)"
+                " VALUES(?,?,?,?,?,?)", ((day_id, *row) for row in incoming[keep:]),
+            )
 
             self._create_passages(connection, day_id)
 
@@ -1187,6 +1192,9 @@ class AnalysisStore:
             else:
                 groups.append([row])
 
+        previous = {p["passage_index"]: p for p in connection.execute(
+            "SELECT * FROM passages WHERE day_id=?", (day_id,)
+        )}
         for passage_index, group in enumerate(groups):
             lines = []
             for row in group:
@@ -1195,20 +1203,33 @@ class AnalysisStore:
                     f"[{float(row['start_seconds']):.2f}-{float(row['end_seconds']):.2f}]"
                     f"{speaker} {row['text']}"
                 )
+            values = (float(group[0]["start_seconds"]), float(group[-1]["end_seconds"]),
+                      "\n".join(lines), json.dumps([int(row["id"]) for row in group]))
+            old = previous.pop(passage_index, None)
+            if old is not None:
+                if values == (old["start_seconds"], old["end_seconds"], old["text"], old["segment_ids_json"]):
+                    continue
+                connection.execute(
+                    "DELETE FROM embeddings WHERE entity_type='passage' AND entity_id=?", (old["id"],)
+                )
             connection.execute(
                 """
                 INSERT INTO passages(
                     day_id, passage_index, start_seconds, end_seconds, text, segment_ids_json
                 ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day_id,passage_index) DO UPDATE SET
+                    start_seconds=excluded.start_seconds, end_seconds=excluded.end_seconds,
+                    text=excluded.text, segment_ids_json=excluded.segment_ids_json
                 """,
-                (
-                    day_id,
-                    passage_index,
-                    float(group[0]["start_seconds"]),
-                    float(group[-1]["end_seconds"]),
-                    "\n".join(lines),
-                    json.dumps([int(row["id"]) for row in group]),
-                ),
+                (day_id, passage_index, *values),
+            )
+        if previous:
+            connection.executemany(
+                "DELETE FROM embeddings WHERE entity_type='passage' AND entity_id=?",
+                ((row["id"],) for row in previous.values()),
+            )
+            connection.execute(
+                "DELETE FROM passages WHERE day_id=? AND passage_index>=?", (day_id, len(groups))
             )
 
     def _with_local_day_paths(self, raw: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:

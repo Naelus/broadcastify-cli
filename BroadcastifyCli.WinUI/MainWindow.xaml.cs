@@ -952,6 +952,8 @@ public sealed partial class MainWindow : Window
             SystemReconciliationText.Text = ReconciliationSummary(
                 "Windows master",
                 status.Reconciliation);
+            if (!string.IsNullOrWhiteSpace(status.StorageStatus))
+                SystemReconciliationText.Text += Environment.NewLine + status.StorageStatus;
 
             SystemQuotaText.Text = quotaStatuses.Count == 0
                 ? "No account allowance status was returned."
@@ -1276,6 +1278,8 @@ public sealed partial class MainWindow : Window
         LanSyncToggle.IsOn = settings.LanSyncEnabled;
         LanDiscoveryToggle.IsOn = settings.LanDiscoveryEnabled;
         LanPeerUrlsBox.Text = settings.LanPeerUrls;
+        PrimaryStorageUrlBox.Text = settings.PrimaryStorageUrl;
+        NasSpeakerToggle.IsOn = settings.NasSpeakerEnabled;
         LanShareToggle.IsOn = settings.LanShareEnabled;
         LanSharePortBox.Value = Math.Clamp(settings.LanSharePort, 1024, 65535);
         var savedAnalysisKey = CredentialStore.TryLoadAnalysisKey();
@@ -2150,6 +2154,8 @@ public sealed partial class MainWindow : Window
             LanSyncEnabled = LanSyncToggle.IsOn,
             LanDiscoveryEnabled = LanDiscoveryToggle.IsOn,
             LanPeerUrls = LanPeerUrlsBox.Text.Trim(),
+            PrimaryStorageUrl = PrimaryStorageUrlBox.Text.Trim(),
+            NasSpeakerEnabled = NasSpeakerToggle.IsOn,
             LanShareEnabled = LanShareToggle.IsOn,
             LanSharePort = RequiredInteger(LanSharePortBox.Value, 8766),
             LastAreaProfileName = _lastAreaProfileName,
@@ -2255,6 +2261,7 @@ public sealed partial class MainWindow : Window
                      AnalysisApiKeyEnvironmentBox,
                      CodexCliPathBox,
                      LanPeerUrlsBox,
+                     PrimaryStorageUrlBox,
                      AnalysisFeedBox,
                  })
         {
@@ -2290,6 +2297,7 @@ public sealed partial class MainWindow : Window
                      LanSyncToggle,
                      LanDiscoveryToggle,
                      LanShareToggle,
+                     NasSpeakerToggle,
                  })
         {
             toggle.Toggled += (_, _) => ScheduleSettingsSave();

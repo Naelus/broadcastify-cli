@@ -9,11 +9,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import warnings
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
@@ -26,6 +27,7 @@ from .asr import (
 )
 from .accelerators import find_whisper_cpp, whisper_cpp_backends
 from .audio import configure_ffmpeg_runtime, find_ffmpeg
+from .nas_speech import PreparedSpeakers
 from .portable_diarization import (
     COMMUNITY_DIARIZATION_ENGINE,
     COMMUNITY_DIARIZATION_QUALITY,
@@ -405,14 +407,6 @@ def _repair_cached_localized_repetition(
 _DIARIZATION_SOURCE_SIGNATURE_SCHEMA = 1
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _combined_source_signature(audio_path: Path) -> dict[str, Any] | None:
     """Describe the retained source audio that built a combined timeline."""
 
@@ -437,10 +431,10 @@ def _combined_source_signature(audio_path: Path) -> dict[str, Any] | None:
         if not isinstance(value, dict):
             return None
         source_name = str(value.get("source_file") or "")
-        if not source_name or Path(source_name).name != source_name:
+        if not source_name or Path(source_name).name != source_name or "\\" in source_name:
             return None
         source_path = audio_path.parent / source_name
-        if not source_path.is_file():
+        if source_path.is_symlink() or not source_path.is_file():
             return None
         try:
             start = float(value.get("combined_start_seconds"))
@@ -457,8 +451,8 @@ def _combined_source_signature(audio_path: Path) -> dict[str, Any] | None:
             return None
         try:
             source_stat = source_path.stat()
-            source_sha256 = _file_sha256(source_path)
-        except OSError:
+            source_sha256 = stable_file_sha256(source_path)
+        except (OSError, RuntimeError):
             return None
         sources.append(
             {
@@ -530,6 +524,75 @@ def _unchanged_source_prefix_seconds(
         if abs(old_duration - new_duration) > 0.01:
             break
     return unchanged_through
+
+
+def _resume_digest(payload: dict[str, Any]) -> str:
+    """Bind the timed evidence to its input proof, including silent intervals."""
+    fields = ("source_signature", "audio_sha256", "processing_fingerprint",
+              "duration", "segments", "words", "speaker_turns", "rendered_text_sha256")
+    return hashlib.sha256(json.dumps(
+        [payload.get(key) for key in fields], sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _SpeechPrefix:
+    through: float
+    segments: list[TranscriptSegment]
+    words: list[TranscriptWord]
+    turns: list[SpeakerTurn]
+
+    @property
+    def offset(self) -> float:
+        # Re-decode context, but give each side of the join a single owner.
+        return self.through - 30.0
+
+    def tail(self, items):
+        for item in items:
+            if (item.start + item.end) / 2 + self.offset < self.through:
+                continue
+            # A fresh clustering run cannot confer the previous speaker's identity.
+            label = f"T{int(self.through)}:{item.speaker}" if item.speaker else None
+            yield replace(item, start=max(self.through, item.start + self.offset),
+                          end=item.end + self.offset, speaker=label)
+
+
+def _speech_prefix(
+    path: Path, signature: dict[str, Any] | None, fingerprint: str,
+) -> _SpeechPrefix | None:
+    if not signature or not path.is_file():
+        return None
+    try:
+        saved = json.loads(path.read_bytes())
+        if (not isinstance(saved, dict) or saved.get("processing_fingerprint") != fingerprint
+                or not saved.get("resume_digest") or saved["resume_digest"] != _resume_digest(saved)
+                or saved.get("transcription_quality", {}).get("status") == "rejected"
+                or saved["source_signature"]["timeline_version"] != signature["timeline_version"]
+                or saved.get("rendered_text_sha256") != stable_file_sha256(path.with_suffix(".txt"))):
+            return None
+        unchanged = _unchanged_source_prefix_seconds(saved["source_signature"], signature)
+        # Leave the last block boundary and MP3 encoder padding to the new decode.
+        limit = min(unchanged, float(saved["duration"])) - 15.0
+        if not math.isfinite(limit) or limit < 180:
+            return None
+        segments = [TranscriptSegment(**row) for row in saved["segments"]]
+        words = [TranscriptWord(**row) for row in saved["words"]]
+        turns = [SpeakerTurn(**row) for row in saved["speaker_turns"]]
+        # Seek a quiet gap near the boundary. Never splice through an utterance.
+        seam = limit
+        for item in sorted([*segments, *turns], key=lambda row: row.end, reverse=True):
+            if item.end < seam - 0.4:
+                break
+            if item.start <= seam + 0.4:
+                seam = item.start - 0.5
+        if seam < 120:
+            return None
+        return _SpeechPrefix(
+            seam, [s for s in segments if s.end <= seam],
+            [w for w in words if w.end <= seam], [t for t in turns if t.end <= seam],
+        )
+    except (OSError, RuntimeError, AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 @contextmanager
@@ -920,6 +983,8 @@ class LocalTranscriber:
         self,
         audio_file: str | Path,
         progress: Callable[[str], None] | None = None,
+        *,
+        prepared: PreparedSpeakers | None = None,
     ) -> Path:
         if self._asr is None and self._external_asr is None:
             raise RuntimeError("The ASR model was not loaded for this local audio operation.")
@@ -942,16 +1007,57 @@ class LocalTranscriber:
                 self._load_diarization_cache(audio_path)
             return json_path
 
+        signature = None
+        if self._external_asr is None and (
+            not self.diarize or getattr(self, "diarization_engine", COMMUNITY_DIARIZATION_ENGINE)
+            == COMMUNITY_DIARIZATION_ENGINE
+        ):
+            signature = _combined_source_signature(audio_path)
+        prefix = _speech_prefix(json_path, signature, self.processing_fingerprint)
+        stamp = audio_path.stat()
+        if prefix is None or not find_ffmpeg():
+            return self._recognize(audio_path, audio_path, progress, signature, None, stamp, prepared)
+        with tempfile.TemporaryDirectory(prefix="speech-tail-") as work:
+            tail = Path(work) / "tail.flac"
+            if progress:
+                progress(f"Reusing {format_timestamp(prefix.through)} of verified speech; processing the changed tail")
+            subprocess.run([
+                str(find_ffmpeg()), "-nostdin", "-loglevel", "error", "-ss", str(prefix.offset),
+                "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000", str(tail),
+            ], check=True, capture_output=True)
+            return self._recognize(audio_path, tail, progress, signature, prefix, stamp, prepared)
+
+    def _recognize(
+        self, audio_path: Path, inference_path: Path, progress: Callable[[str], None] | None,
+        signature: dict[str, Any] | None, prefix: _SpeechPrefix | None, stamp: os.stat_result,
+        prepared: PreparedSpeakers | None,
+    ) -> Path:
+        transcript_dir = audio_path.parent / "transcripts"
+        json_path = transcript_dir / f"{audio_path.stem}.json"
+        txt_path = json_path.with_suffix(".txt")
         if self.diarize and progress:
             progress(f"Preparing diarization for {audio_path.name}")
-        turns = self._diarize(audio_path, progress=progress) if self.diarize else []
+        use_nas = bool(
+            self.diarize and prepared and self.diarization_engine == COMMUNITY_DIARIZATION_ENGINE
+            and (self.min_speakers, self.max_speakers) == (2, 8)
+            and prepared.offset == (prefix.offset if prefix else 0.0)
+            and prepared.audio_sha256 == stable_file_sha256(audio_path)
+        )
+        if use_nas and prepared:
+            turns = prepared.turns
+            self._diarization_details = {"execution": "nas-cpu", "elapsed_seconds": prepared.elapsed}
+            if progress:
+                progress("Verified NAS speaker turns; running transcription on Windows.")
+        else:
+            self._diarization_details = {}
+            turns = self._diarize(inference_path, progress=progress) if self.diarize else []
         torch = getattr(self, "_torch", None)
         if self.diarize and self.diarization_device == "cuda" and torch is not None:
             # Speaker inference uses PyTorch, while CUDA Whisper uses its own
             # allocator. Release unused speaker workspace before ASR competes
             # for that VRAM; live model tensors remain allocated.
             torch.cuda.empty_cache()
-        with measure("transcribe", audio_seconds(audio_path), audio_path.parent.name) as timing:
+        with measure("transcribe", audio_seconds(inference_path), audio_path.parent.name) as timing:
             words: list[TranscriptWord] = []
             fallback_segments: list[TranscriptSegment] = []
             language = "en"
@@ -1031,7 +1137,7 @@ class LocalTranscriber:
                 if self._batched:
                     transcribe_args["batch_size"] = self.batch_size
                 assert self._asr is not None
-                raw_segments, info = self._asr.transcribe(str(audio_path), **transcribe_args)
+                raw_segments, info = self._asr.transcribe(str(inference_path), **transcribe_args)
                 language = getattr(info, "language", "en")
                 language_probability = getattr(info, "language_probability", None)
                 duration = getattr(info, "duration", None)
@@ -1068,9 +1174,21 @@ class LocalTranscriber:
                             )
                         )
 
+            timing.units = float(duration or timing.units)
+            if prefix:
+                words = list(prefix.tail(words))
+                fallback_segments = list(prefix.tail(fallback_segments))
+                turns = prefix.turns + list(prefix.tail(turns))
+                duration = prefix.offset + float(duration or timing.units)
+                asr_metadata["verified_prefix_seconds"] = prefix.through
+                asr_metadata["decoded_from_seconds"] = prefix.offset
+                asr_metadata["speaker_scope"] = "per-inference-window"
             output_segments = group_words(words) if words else [
                 value for value in fallback_segments if value.text
             ]
+            if prefix:
+                output_segments = prefix.segments + output_segments
+                words = prefix.words + words
             output_segments, discarded_segments = _discard_localized_repetition_segments(
                 output_segments
             )
@@ -1101,7 +1219,6 @@ class LocalTranscriber:
                 )
             transcript_dir.mkdir(parents=True, exist_ok=True)
 
-            timing.units = float(duration or timing.units)
             actual_model = str(asr_metadata.get("model") or self.model_name)
             rendered_text = _render_transcript_segments(output_segments)
             payload = {
@@ -1146,7 +1263,7 @@ class LocalTranscriber:
                     if self.diarize
                     else None
                 ),
-                "diarization_device": self.diarization_device,
+                "diarization_device": "nas-cpu" if use_nas else self.diarization_device,
                 "diarization_metadata": (
                     dict(getattr(self, "_diarization_details", {}))
                     if self.diarize
@@ -1159,6 +1276,16 @@ class LocalTranscriber:
                     rendered_text.encode("utf-8")
                 ).hexdigest(),
             }
+            current = audio_path.stat()
+            if (current.st_size, current.st_mtime_ns, current.st_ino) != (
+                stamp.st_size, stamp.st_mtime_ns, stamp.st_ino
+            ):
+                raise RuntimeError("Recording changed during processing; retry the retained audio.")
+            if signature:
+                payload["source_signature"] = signature
+                payload["resume_digest"] = _resume_digest(payload)
+            if (prefix or use_nas) and self.diarize:
+                self._save_diarization_cache(audio_path, turns)
             json_temp = json_path.with_suffix(json_path.suffix + ".tmp")
             txt_temp = txt_path.with_suffix(txt_path.suffix + ".tmp")
             try:
@@ -1285,11 +1412,6 @@ class LocalTranscriber:
     ) -> bool:
         if not json_path.is_file() or not txt_path.is_file():
             return False
-        if (
-            min(json_path.stat().st_mtime, txt_path.stat().st_mtime)
-            < audio_path.stat().st_mtime
-        ):
-            return False
         try:
             _repair_cached_localized_repetition(json_path, txt_path)
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
@@ -1299,6 +1421,13 @@ class LocalTranscriber:
         except (OSError, json.JSONDecodeError):
             return False
         saved_audio_sha256 = str(payload.get("audio_sha256") or "")
+        # Copies and a deterministic re-combine can change timestamps without
+        # changing the audio. Legacy transcripts still require the date check.
+        if not saved_audio_sha256 and (
+            min(json_path.stat().st_mtime_ns, txt_path.stat().st_mtime_ns)
+            < audio_path.stat().st_mtime_ns
+        ):
+            return False
         if saved_audio_sha256:
             try:
                 if stable_file_sha256(audio_path) != saved_audio_sha256:

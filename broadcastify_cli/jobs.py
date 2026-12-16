@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from . import nas_speech
 from .audio import combine_mp3_files, combined_output_is_current
 from .broadcastify import BroadcastifyClient, DownloadLimitExceeded
 from .lan_sync import (
@@ -617,6 +618,15 @@ class JobRunner:
             "local_cache": 0,
         }
         processing_days_started = 0
+        primary_url = os.environ.get("BROADCASTIFY_PRIMARY_URL", "").strip()
+        offer_speakers = bool(
+            primary_url and os.environ.get("BROADCASTIFY_NAS_SPEAKERS") == "true"
+            and not follower and cache_checker and self.request.max_processing_days is not None
+            and self.request.combine and self.request.diarize
+            and self.request.diarization_engine == "community-1"
+            and (self.request.min_speakers, self.request.max_speakers) == (2, 8)
+            and cache_checker.asr_engine == "faster-whisper"
+        )
 
         def matching_transcripts(inputs: list[Path]) -> list[Path]:
             current = getattr(cache_checker, "current_transcripts", None)
@@ -668,15 +678,17 @@ class JobRunner:
                 continue
 
             combined = None
+            offered = False
             if (self.request.max_processing_days is not None
                     and self.request.transcribe and self.request.diarize
                     and self.request.diarization_engine == "community-1"):
                 from .library import current_day_processing_not_before
                 stem = f"combined_{self.request.feed_id}_{archive_date:%Y%m%d}"
                 previous_audio = day_dir / f"{stem}.mp3"
+                offered = offer_speakers and bool(nas_speech.pending(previous_audio))
                 transcript = day_dir / "transcripts" / f"{stem}.json"
                 due = current_day_processing_not_before(transcript, archive_date)
-                if due and not combined_output_is_current(
+                if due and not offered and not combined_output_is_current(
                     previous_audio, day_dir / f"{stem}.manifest.json", audio_files,
                 ):
                     pending_processing_days.append(day_label)
@@ -690,7 +702,11 @@ class JobRunner:
                         "audio_files": [str(path) for path in audio_files],
                         "transcripts": [], "combined_file": str(previous_audio)})
                     continue
-            if self.request.combine and audio_files:
+            if offered:
+                # New raw blocks are safe. Keep the exact recording already
+                # being labeled until this pass imports it or falls back.
+                combined = previous_audio
+            elif self.request.combine and audio_files:
                 self.emit(
                     {
                         "type": "stage",
@@ -703,7 +719,7 @@ class JobRunner:
                     self.request.feed_id,
                     archive_date,
                     source_files=audio_files,
-                    delete_sources=not self.request.keep_originals,
+                    delete_sources=not self.request.keep_originals and not primary_url,
                     feed_name=self.request.feed_name,
                 )
 
@@ -793,6 +809,23 @@ class JobRunner:
                             }
                         )
                 elif not transcripts:
+                    prepared = None
+                    if offer_speakers and combined:
+                        prepared = nas_speech.offer(
+                            combined, cache_checker, primary_url, self.lan_sync.sync_key,
+                        )
+                        if prepared == "pending":
+                            pending_processing_days.append(day_label)
+                            batched_processing_days.add(day_label)
+                            processing_roles["deferred"] += 1
+                            self.emit({"type": "log", "stage": "lan_processing", "message":
+                                       f"NAS labeling speakers for {day_label}; acquisition can continue."})
+                            day_results.append({"date": day_label, "audio_files": [str(path) for path in audio_files],
+                                                "transcripts": [], "combined_file": str(combined)})
+                            continue
+                        if prepared is None:
+                            self.emit({"type": "log", "stage": "lan_processing", "message":
+                                       f"Windows handling speaker overflow for {day_label}."})
                     processing_days_started += 1
                     transcriber = inference_transcriber()
                     self.emit(
@@ -818,7 +851,12 @@ class JobRunner:
                             }
                         )
 
-                    if processing_turn.is_leader:
+                    if isinstance(prepared, nas_speech.PreparedSpeakers) and combined:
+                        transcripts = [transcriber.transcribe_file(
+                            combined, progress=lambda detail: transcription_progress(1, 1, detail),
+                            prepared=prepared,
+                        )]
+                    elif processing_turn.is_leader:
                         heartbeat_manager = self.lan_sync.maintain_processing_lease(
                             processing_turn
                         )
@@ -889,6 +927,8 @@ class JobRunner:
                             progress=transcription_progress,
                         )
 
+            if transcripts and combined and offered:
+                nas_speech.finish(combined)
             day_results.append(
                 {
                     "date": day_label,

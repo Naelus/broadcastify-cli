@@ -1,0 +1,115 @@
+"""Exercise an actual lossless handoff, re-entry, and desktop overflow without models."""
+import json
+from pathlib import Path
+import subprocess
+import threading
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+from broadcastify_cli import nas_speech
+from broadcastify_cli.audio import find_ffmpeg
+from broadcastify_cli.transcription import LocalTranscriber, SpeakerTurn
+from broadcastify_cli.web_app import create_server
+
+
+def recording(day: Path, blocks: int) -> Path:
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        pytest.skip("Real lossless boundary needs FFmpeg")
+    path = day / "combined_90001_20260303.flac"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=sample_rate=16000:channel_layout=mono",
+        "-t", str(300 * blocks), str(path),
+    ], check=True)
+    sources = []
+    for i in range(blocks):
+        raw = day / f"block{i}.mp3"
+        if not raw.exists():
+            raw.write_bytes(bytes([i]))
+        sources.append(dict(source_file=raw.name, combined_start_seconds=i * 300, trimmed_duration_seconds=300))
+    path.with_suffix(".manifest.json").write_text(json.dumps(dict(
+        combined_file=path.name, timeline_version=2, sources=sources,
+    )), encoding="utf-8")
+    return path
+
+
+def test_growing_recording_keeps_evidence_and_labels_only_the_changed_tail(tmp_path: Path) -> None:
+    calls = []
+    transcriber = LocalTranscriber(asr_engine="faster-whisper", diarize=True, load_models=False)
+
+    def labels(path, **kwargs):
+        with path.open("rb") as clip:
+            seconds = nas_speech._duration(clip.read(26))
+        calls.append(seconds)
+        return [SpeakerTurn(seconds - 32, seconds - 27, "SPEAKER_01")]
+
+    def recognize(path, **kwargs):
+        seconds = calls[-1]
+        words = [SimpleNamespace(word=f" message{len(calls)}", start=seconds-30, end=seconds-28)]
+        if len(calls) == 2:
+            words.insert(0, SimpleNamespace(word=" message1", start=15, end=17))
+        return [SimpleNamespace(text="radio", words=words)], SimpleNamespace(duration=seconds)
+
+    transcriber._diarize = labels
+    transcriber._asr = SimpleNamespace(transcribe=recognize)
+    transcriber.backend_description = "fixture"
+    transcript = transcriber.transcribe_file(recording(tmp_path, 1))
+    audio = recording(tmp_path, 2)
+    transcriber.transcribe_file(audio)
+    transcriber.transcribe_file(audio)
+    payload = json.loads(transcript.read_bytes())
+    assert calls[0] == 300 and 300 < calls[1] < 370 and len(calls) == 2
+    assert [word["start"] for word in payload["words"]] == [270, 570]
+    assert payload["words"][0]["speaker"] != payload["words"][1]["speaker"]
+    assert payload["text"] == "message1 message2"
+    (tmp_path / "block0.mp3").write_bytes(b"correction")
+    audio = recording(tmp_path, 3)
+    transcriber.transcribe_file(audio)
+    assert calls[-1] == 900 and "message1" not in json.loads(transcript.read_bytes())["text"]
+
+
+def test_single_nas_slot_preserves_download_turns_and_rejects_wrong_results(tmp_path: Path, monkeypatch) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "heartbeat").touch()
+    for key, value in {
+        "BROADCASTIFY_LAN_ROLE": "follower", "BROADCASTIFY_LAN_SHARING": "true",
+        "BROADCASTIFY_LAN_DISCOVERY_ENABLED": "false", "BROADCASTIFY_PRIMARY_STORAGE": "true",
+        "BROADCASTIFY_LAN_MASTER_URL": "http://127.0.0.1:8766",
+        "BROADCASTIFY_SPEAKER_SPOOL": str(spool), "BROADCASTIFY_LAN_SYNC_KEY": "test",
+    }.items():
+        monkeypatch.setenv(key, value)
+    server = create_server(output_dir=tmp_path / "nas", working_dir=tmp_path, port=0)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    audio = recording(tmp_path, 1)
+    checker = LocalTranscriber(asr_engine="faster-whisper", diarize=True, load_models=False)
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(url + nas_speech.ROUTE + "0"*64, headers={
+                "X-Radio-Archive-LAN-Key": "test", "X-Forwarded-For": "127.0.0.1",
+            }, timeout=2)
+            assert response.status_code == 403
+        assert nas_speech.offer(audio, checker, url, "test") == "pending"
+        assert nas_speech.offer(audio, checker, url, "test") == "pending"
+        [clip] = list(spool.glob("*.flac"))
+        overflow = tmp_path / "overflow"
+        overflow.mkdir()
+        assert nas_speech.offer(recording(overflow, 1), checker, url, "test") is None
+        result = dict(state="complete", profile=nas_speech.PROFILE, sha256="f"*64,
+                      duration=300, elapsed=50, turns=[dict(start=1, end=2, speaker="SPEAKER_01")])
+        clip.with_suffix(".json").write_text(json.dumps(result), encoding="utf-8")
+        assert nas_speech.offer(audio, checker, url, "test") is None
+        result["sha256"] = clip.stem
+        clip.with_suffix(".json").write_text(json.dumps(result), encoding="utf-8")
+        prepared = nas_speech.offer(audio, checker, url, "test")
+        assert prepared.turns == [SpeakerTurn(1, 2, "SPEAKER_01")]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+    assert nas_speech.offer(audio, checker, url, "test") is None

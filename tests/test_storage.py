@@ -361,3 +361,10 @@ def test_embedding_batch_cannot_attach_old_text_to_reused_passage_id(tmp_path: P
         store.save_embeddings("passage", [(current["id"], new_hash, 1, b"new-vector")], "offline")
         assert len(store.passage_embeddings("90001", archive_date, archive_date, "offline")) == 1
         assert store.passages_missing_embeddings("offline") == []
+        payload = json.loads(transcript.read_bytes())
+        payload["segments"].append({"start": 8000, "end": 8002, "text": "Later dispatch."})
+        transcript.write_text(json.dumps(payload), encoding="utf-8")
+        store.import_transcript("90001", archive_date, transcript)
+        missing = store.passages_missing_embeddings("offline")
+        assert len(missing) == 1 and "Later dispatch." in missing[0]["text"]
+        assert len(store.passage_embeddings("90001", archive_date, archive_date, "offline")) == 1

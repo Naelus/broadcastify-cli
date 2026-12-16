@@ -1178,16 +1178,18 @@ def _archive_source_snapshot(
 
 
 def _transcript_is_current(audio: Path, transcript: Path) -> bool:
-    """Reject results created before the combined recording was refreshed."""
+    """A newer recording needs a matching content proof, not a touched transcript."""
 
     try:
-        return (
-            audio.is_file()
-            and transcript.is_file()
-            and transcript.stat().st_size > 0
-            and transcript.stat().st_mtime_ns >= audio.stat().st_mtime_ns
-        )
-    except OSError:
+        if not audio.is_file() or not transcript.is_file() or not transcript.stat().st_size:
+            return False
+        if transcript.stat().st_mtime_ns >= audio.stat().st_mtime_ns:
+            return True
+        from .transcription import stable_file_sha256
+        payload = json.loads(transcript.read_bytes())
+        digest = payload.get("audio_sha256") if isinstance(payload, dict) else None
+        return bool(digest and digest == stable_file_sha256(audio))
+    except (OSError, RuntimeError, ValueError):
         return False
 
 

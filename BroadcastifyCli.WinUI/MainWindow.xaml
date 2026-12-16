@@ -1432,6 +1432,11 @@
                                                          PlaceholderText="http://10.0.0.25:8765"
                                                          AcceptsReturn="True" TextWrapping="Wrap" MinHeight="72"
                                                          Description="One numeric private-address app URL per line. Windows remains independent; when pull reuse is enabled, it checks only the selected day and verifies every transfer with SHA-256." />
+                                                <TextBox x:Name="PrimaryStorageUrlBox" Header="Primary NAS archive"
+                                                         PlaceholderText="Private app URL, or blank for Windows only"
+                                                         Description="Use a trusted storage node paired to this PC. Windows keeps a working copy and continues offline. Nothing is evicted automatically." />
+                                                <ToggleSwitch x:Name="NasSpeakerToggle" Header="Offer scheduled speaker labeling to the primary NAS"
+                                                              OffContent="Windows only" OnContent="Windows handles overflow" />
                                                 <InfoBar x:Name="LanShareInfoBar" IsOpen="True" IsClosable="False"
                                                          Severity="Informational" Title="Checking optional follower access"
                                                          Message="Windows works standalone by default. Followers cannot supply credentials, transcripts, or analysis." />

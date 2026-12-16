@@ -358,6 +358,54 @@ def test_follower_pulls_completed_source_and_master_authored_result_delta(
         thread.join(timeout=3)
 
 
+def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    master, storage = tmp_path / "master", tmp_path / "storage"
+    day, feed, fingerprint = date(2026, 7, 13), "90001", "b" * 64
+    _retained_transcribed_feed_day(master, feed, day, fingerprint)
+    with PipelineSyncStore(master) as journal:
+        journal.record_result(feed, day, fingerprint)
+    server = create_lan_node_server(
+        master, host="127.0.0.1", port=0, discovery_enabled=False, role="master",
+    )
+    server.quiet = True
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
+    thread.start()
+    client = LanArchiveSyncClient(
+        enabled=True, discovery_enabled=False, role="follower", primary_storage=True,
+        master_url=f"http://127.0.0.1:{server.server_port}",
+    )
+    try:
+        assert client.sync_changes(storage).result_events == 1
+        folder = Path(feed) / day.strftime("%Y%m%d") / "transcripts"
+        source = next((master / folder).glob("*.json"))
+        published = storage / folder / source.name
+        previous = published.read_bytes()
+        corrected = b"Verified correction.\n"
+        source.with_suffix(".txt").write_bytes(corrected)
+        payload = json.loads(previous)
+        payload["rendered_text_sha256"] = hashlib.sha256(corrected).hexdigest()
+        source.write_text(json.dumps(payload), encoding="utf-8")
+        with PipelineSyncStore(master) as journal:
+            journal.record_result(feed, day, fingerprint)
+        with monkeypatch.context() as patches:
+            def offline(*_args):
+                raise OSError("connection lost")
+            patches.setattr(client, "_download_transcript_artifact", offline)
+            assert client.sync_changes(storage).failures
+            assert published.read_bytes() == previous
+        assert client.sync_changes(storage).result_events == 1
+        assert published.read_bytes() == source.read_bytes()
+        assert published.with_suffix(".txt").read_bytes() == corrected
+        assert any(p.read_bytes() == previous for p in published.parents[1].rglob("*.json"))
+        assert client.sync_changes(storage).bytes_copied == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 def test_follower_retries_unavailable_result_without_blocking_newer_work(
     tmp_path: Path,
 ) -> None:

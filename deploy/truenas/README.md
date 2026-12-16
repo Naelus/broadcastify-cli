@@ -48,6 +48,29 @@ Replacing or rolling back the image therefore does not delete the library.
 TrueNAS recommends host-path datasets instead of ixVolumes for production data
 that needs ordinary backup and snapshot handling.
 
+## Optional primary archive and speaker slot
+
+Set the private URL of the paired storage app under **Processing → Primary
+NAS archive** on Windows. Pair the NAS to the Windows processing host before
+enabling [the compose overlay](primary.example.yaml). Keep provider credentials
+and all automatic acquisition on the processing host. Do not publish the
+desktop or the speaker spool through any tunnel.
+
+Stage a **separate local dataset directory** and database; verify source,
+combined audio, manifest, text and transcript hashes as the application user
+before switching the web service's output and database paths. Preserve the
+original dataset and desktop working copy. Start journal replay at a verified
+baseline or leave it unset to replay all completed changes. Check System
+Activity and test playback and a new result before considering any cleanup.
+
+For optional speaker inference mount a matching CPU-only Python runtime
+(pyannote.audio 4.0.7, Torch 2.11 CPU) and the approved cached Community-1
+model snapshots read-only. The spool must be a separate private directory
+writable by the app UID. The worker has no network access. The web process
+accepts bounded work solely from the processing host on the direct LAN.
+Without this worker, leave the speaker toggle off. Primary storage works
+independently of speaker inference.
+
 ## 1. Create persistent storage
 
 Create a dataset such as `ssd_pool/radio-archive`, then grant the selected app

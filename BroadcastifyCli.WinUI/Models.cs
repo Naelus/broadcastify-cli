@@ -2041,6 +2041,9 @@ public sealed record ArchiveQuotaStatus
 
 internal sealed record CoordinatedActivityStatus
 {
+    [JsonPropertyName("storage_status")]
+    public string StorageStatus { get; init; } = "";
+
     [JsonPropertyName("connected")]
     public bool Connected { get; init; }
 

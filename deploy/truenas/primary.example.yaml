@@ -1,0 +1,48 @@
+# Merge with the paired web app, after staging and verifying a local dataset.
+# Never mount Windows' live SQLite file. Provide an offline CPU runtime and
+# approved Community-1 cache on read-only mounts, separate from the spool.
+services:
+  web:
+    environment:
+      BROADCASTIFY_PRIMARY_STORAGE: "true"
+      BROADCASTIFY_SPEAKER_SPOOL: /spool
+      BROADCASTIFY_LAN_BACKGROUND_SYNC: "true"
+      BROADCASTIFY_LAN_DISCOVERY_ENABLED: "false"
+      BROADCASTIFY_LAN_RECONCILE_SECONDS: "60"
+    volumes:
+      - SPEAKER_SPOOL_PATH:/spool
+  speakers:
+    image: SAME_IMAGE_AS_WEB
+    user: "950:950"
+    network_mode: none
+    read_only: true
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 4
+    cpu_shares: 128
+    mem_limit: 9g
+    memswap_limit: 9g
+    pids_limit: 384
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=1g"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; import time; assert time.time()-Path('/spool/heartbeat').stat().st_mtime < 45"]
+      start_period: 60s
+      interval: 30s
+    entrypoint: ["python", "-m", "broadcastify_cli.nas_speech"]
+    command: []
+    environment:
+      BROADCASTIFY_SPEAKER_SPOOL: /spool
+      HOME: /tmp
+      PYTHONPATH: /opt/accuracy
+      HF_HOME: /models
+      HF_HUB_OFFLINE: "1"
+      PYANNOTE_METRICS_ENABLED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    volumes:
+      - SPEAKER_SPOOL_PATH:/spool
+      - CPU_RUNTIME_PATH:/opt/accuracy:ro
+      - COMMUNITY_MODEL_HUB_PATH:/models/hub:ro

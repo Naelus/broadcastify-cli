@@ -29,7 +29,15 @@ def _write_index(path: Path, payload: dict[str, Any]) -> None:
             json.dumps(payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        temporary.replace(path)
+        for delay in (0.02, 0.06, 0.15, None):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError:
+                if delay is None or os.name != "nt":
+                    raise
+                # A short-lived reader can deny replacement on Windows.
+                time.sleep(delay)
     finally:
         try:
             temporary.unlink(missing_ok=True)
@@ -535,11 +543,14 @@ def remember_archive_identity(
             # caller handling a provider filename collision must materialize a
             # second filename before it records the new identity.
             return
-        payload["archives"][normalized_id] = {
+        identity = {
             "filename": source.name,
             "listing_prefix": str(listing_prefix or "")[:12],
             "size": source.stat().st_size,
         }
+        if payload["archives"].get(normalized_id) == identity:
+            return
+        payload["archives"][normalized_id] = identity
         _write_index(path, payload)
 
 

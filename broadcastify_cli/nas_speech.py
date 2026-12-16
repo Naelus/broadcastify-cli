@@ -1,0 +1,319 @@
+"""A single, offline Community-1 slot. The NAS never authors ASR or analysis.
+
+Only the paired processing host can deposit verified, bounded mono FLAC work.
+The isolated worker sees a spool and read-only model cache, not the archive,
+credentials, application database, or network.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, BinaryIO
+
+MAX_SECONDS = 3 * 3600
+MAX_BYTES = 320 * 1024 * 1024
+MAX_WAIT = 75 * 60
+ROUTE = "/api/lan/v1/speakers/"
+PROFILE = "community-1:2:8:v1"
+_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class PreparedSpeakers:
+    audio_sha256: str
+    offset: float
+    elapsed: float
+    turns: list
+
+
+def _marker(audio: Path) -> Path:
+    return audio.parent / "transcripts" / f".{audio.stem}.speaker-job"
+
+
+def pending(audio: Path) -> dict | None:
+    """Keep the offered recording stable across scheduler turns, not the raw downloads."""
+    try:
+        data = json.loads(_marker(audio).read_bytes())
+        stat = audio.stat()
+        if (isinstance(data, dict) and data.get("state") == "running"
+                and data["stamp"] == [stat.st_size, stat.st_mtime_ns]
+                and 0 <= time.time() - data["started"] <= MAX_WAIT):
+            return data
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _verified_result(result: dict, job: dict) -> PreparedSpeakers:
+    from .transcription import SpeakerTurn
+    duration = float(result["duration"])
+    elapsed = float(result["elapsed"])
+    if (result["profile"] != PROFILE or result["sha256"] != job["sha256"]
+            or not 0 < duration <= MAX_SECONDS or duration != job["duration"]
+            or not 0 < elapsed <= MAX_WAIT or len(result["turns"]) > 100000):
+        raise ValueError("Mismatched speaker result.")
+    turns = []
+    for row in result["turns"]:
+        turn = SpeakerTurn(**row)
+        if (not 0 <= turn.start < turn.end <= duration + .1
+                or not re.fullmatch(r"SPEAKER_[0-9]{2}", turn.speaker)
+                or (turns and turn.start < turns[-1].start)):
+            raise ValueError("Invalid speaker times or labels.")
+        turns.append(turn)
+    return PreparedSpeakers(job["audio"], job["offset"], elapsed, turns)
+
+
+def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | str | None:
+    """One short poll or transfer. Never hold a scheduling turn for inference."""
+    import requests
+    from .audio import find_ffmpeg
+    from .lan_sync import normalize_peer_url
+    from .transcription import _combined_source_signature, _speech_prefix, stable_file_sha256
+
+    marker = _marker(audio)
+    job = pending(audio)
+    try:
+        endpoint = normalize_peer_url(url) + ROUTE
+        with requests.Session() as session:
+            session.trust_env = False
+            if key:
+                session.headers["X-Radio-Archive-LAN-Key"] = key
+
+            def poll(digest: str) -> dict:
+                with session.get(endpoint + digest, timeout=(1, 3), allow_redirects=False,
+                                 stream=True) as response:
+                    if response.status_code != 200 or not 0 < int(response.headers.get("Content-Length", 0)) <= 8_000_000:
+                        raise ValueError("Unavailable worker.")
+                    data = response.json()
+                    if data["profile"] != PROFILE or data["sha256"] != digest:
+                        raise ValueError("Unpaired worker.")
+                    return data
+
+            if job:
+                result = poll(job["sha256"])
+                if result["state"] == "running":
+                    return "pending"
+                if result["state"] == "complete" and job["audio"] == stable_file_sha256(audio):
+                    return _verified_result(result, job)
+                return None
+            if poll("0" * 64)["state"] != "available":
+                return None
+            signature = _combined_source_signature(audio)
+            if not signature:
+                return None
+            transcript = audio.parent / "transcripts" / f"{audio.stem}.json"
+            prefix = _speech_prefix(transcript, signature, checker.processing_fingerprint)
+            offset = prefix.offset if prefix else 0.0
+            end = signature["sources"][-1]
+            if end["combined_start_seconds"] + end["trimmed_duration_seconds"] - offset > MAX_SECONDS:
+                return None
+            with tempfile.TemporaryDirectory(prefix="nas-speakers-") as work:
+                clip = Path(work) / "input.flac"
+                stamp = audio.stat()
+                subprocess.run([
+                    str(find_ffmpeg()), "-nostdin", "-loglevel", "error", "-ss", str(offset),
+                    "-i", str(audio), "-vn", "-ac", "1", "-ar", "16000", str(clip),
+                ], check=True, timeout=90, capture_output=True)
+                if not 0 < clip.stat().st_size <= MAX_BYTES:
+                    return None
+                digest = stable_file_sha256(clip)
+                with clip.open("rb") as f:
+                    duration = _duration(f.read(26))
+                job = dict(sha256=digest, audio=stable_file_sha256(audio), offset=offset,
+                           stamp=[stamp.st_size, stamp.st_mtime_ns], duration=duration,
+                           started=time.time(), state="running")
+                if job["stamp"] != [audio.stat().st_size, audio.stat().st_mtime_ns]:
+                    return None
+                result = poll(digest)
+                if result["state"] == "available":
+                    with clip.open("rb") as f, session.post(
+                        endpoint + digest, data=f, headers={"Content-Type": "audio/flac"},
+                        timeout=(3, 15), allow_redirects=False,
+                    ) as response:
+                        if response.status_code != 200:
+                            return None
+                        result = response.json()
+                if result["state"] == "complete":
+                    return _verified_result(result, job)
+                if result["state"] == "running" and result["sha256"] == digest:
+                    marker.parent.mkdir(exist_ok=True)
+                    _write(marker, job)
+                    return "pending"
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError,
+            requests.RequestException):
+        return None
+    return None
+
+
+def finish(audio: Path) -> None:
+    if _marker(audio).is_file():
+        _write(_marker(audio), {"state": "finished"})
+
+
+def _write(path: Path, data: dict[str, Any]) -> None:
+    pending = path.with_suffix(".partial")
+    pending.write_text(json.dumps(data, allow_nan=False, separators=(",", ":")), encoding="utf-8")
+    pending.replace(path)
+
+
+def _duration(header: bytes) -> float:
+    # STREAMINFO, 16 kHz mono, with a declared sample count.
+    if (len(header) < 26 or header[:4] != b"fLaC" or header[4] & 127
+            or int.from_bytes(header[5:8], "big") != 34):
+        raise ValueError("Invalid lossless clip.")
+    field = int.from_bytes(header[18:26], "big")
+    duration = (field & ((1 << 36) - 1)) / 16000
+    if field >> 44 != 16000 or (field >> 41) & 7 or not 0 < duration <= MAX_SECONDS:
+        raise ValueError("Unsupported speech clip.")
+    return duration
+
+
+def status(root: Path, digest: str) -> dict[str, Any]:
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("Invalid clip ID.")
+    result = root / f"{digest}.json"
+    if result.is_file() and not result.is_symlink():
+        return json.loads(result.read_bytes())
+    heartbeat = root / "heartbeat"
+    state = "available"
+    if not heartbeat.exists() or time.time() - heartbeat.stat().st_mtime > 45:
+        state = "offline"
+    elif any(root.glob("*.flac")):
+        state = "running" if (root / f"{digest}.flac").exists() else "busy"
+    return {"state": state, "profile": PROFILE, "sha256": digest}
+
+
+def submit(root: Path, digest: str, stream: BinaryIO, length: int) -> dict[str, Any]:
+    if not 0 < length <= MAX_BYTES:
+        raise ValueError("Invalid clip size.")
+    if not _lock.acquire(blocking=False):
+        return {"state": "busy"}
+    try:
+        current = status(root, digest)
+        if current["state"] != "available":
+            return current
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            path = Path(scratch) / "upload"
+            check = hashlib.sha256()
+            with path.open("xb") as out:
+                while length:
+                    chunk = stream.read(min(length, 256 * 1024))
+                    if not chunk:
+                        raise ValueError("Incomplete speech clip.")
+                    check.update(chunk)
+                    out.write(chunk)
+                    length -= len(chunk)
+            if check.hexdigest() != digest:
+                raise ValueError("Speech clip changed in transit.")
+            with path.open("rb") as clip:
+                _duration(clip.read(26))
+            path.replace(root / f"{digest}.flac")
+        return {"state": "running", "profile": PROFILE, "sha256": digest}
+    finally:
+        _lock.release()
+
+
+class _ActiveSpeakerEmbedding:
+    """CPU WeSpeaker TSTP: a zero-weight row always pools to zero statistics.
+
+    Preserve the network's actual post-pooling bias for those rows. Every
+    nonempty mask (even one frame) still goes through the original model.
+    """
+    def __init__(self, embedding):
+        self.embedding = embedding
+        self.empty = None
+
+    def __getattr__(self, name):
+        return getattr(self.embedding, name)
+
+    def __call__(self, waveforms, masks=None):
+        import numpy as np
+        if masks is None or masks.ndim != 2 or masks.device.type != "cpu":
+            return self.embedding(waveforms, masks=masks)
+        active = masks.ne(0).any(dim=1)
+        rows = active.numpy()
+        if rows.all():
+            return self.embedding(waveforms, masks=masks)
+        if self.empty is None:
+            i = int(np.flatnonzero(~rows)[0])
+            self.empty = self.embedding(waveforms[i:i+1], masks=masks[i:i+1])[0]
+        output = np.broadcast_to(self.empty, (len(rows), len(self.empty))).copy()
+        if rows.any():
+            output[rows] = self.embedding(waveforms[active], masks=masks[active])
+        return output
+
+
+def _optimize_cpu(pipeline) -> None:
+    from importlib.metadata import version
+    embedding = getattr(pipeline, "_embedding", None)
+    model = getattr(embedding, "model_", None)
+    pool = getattr(getattr(model, "resnet", None), "pool", None)
+    if (version("pyannote.audio") == "4.0.7" and type(model).__name__ == "WeSpeakerResNet34"
+            and type(pool).__name__ == "TSTP" and not model.training
+            and str(embedding.device) == "cpu"):
+        # One dedicated, offline worker instance only; never change global
+        # pipeline behavior or alter the desktop's CUDA batch shapes.
+        object.__setattr__(pipeline, "_embedding", _ActiveSpeakerEmbedding(embedding))
+
+
+def run_worker(root: Path) -> None:
+    from dataclasses import asdict
+    from .transcription import LocalTranscriber, stable_file_sha256
+
+    def heartbeat() -> None:
+        while True:
+            (root / "heartbeat").touch()
+            time.sleep(10)
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["PYANNOTE_METRICS_ENABLED"] = "0"
+    engine = LocalTranscriber(
+        model_name="turbo", device="cpu", diarize=True, diarization_device="cpu",
+        min_speakers=2, max_speakers=8, load_asr=False, batch_size=8,
+    )
+    _optimize_cpu(engine._diarization_pipeline)
+    threading.Thread(target=heartbeat, daemon=True).start()
+    while True:
+        path = next(root.glob("*.flac"), None)
+        if path is None:
+            time.sleep(2)
+            continue
+        digest = path.stem
+        if path.is_symlink() or not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("Unsafe speech spool entry.")
+        target = root / f"{digest}.json"
+        if target.is_file():
+            # Only the staged transfer is transient; never touch source audio.
+            path.unlink()
+            continue
+        started = time.monotonic()
+        result = {"sha256": digest, "profile": PROFILE}
+        try:
+            if stable_file_sha256(path) != digest:
+                raise ValueError("Input digest mismatch.")
+            with path.open("rb") as clip:
+                duration = _duration(clip.read(26))
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                source = Path(work) / path.name
+                os.link(path, source)
+                turns = engine._diarize(source)
+            result.update(state="complete", duration=duration,
+                          turns=[asdict(turn) for turn in turns],
+                          elapsed=round(time.monotonic() - started, 2))
+            _write(target, result)
+            print(f"Completed {duration:.1f}s in {result['elapsed']}s ({len(turns)} turns)", flush=True)
+        except Exception as exc:
+            print(f"Desktop fallback: {type(exc).__name__}", flush=True)
+            _write(target, {"state": "failed", "profile": PROFILE, "sha256": digest})
+
+
+if __name__ == "__main__":
+    run_worker(Path(os.environ["BROADCASTIFY_SPEAKER_SPOOL"]).resolve(strict=True))

@@ -485,10 +485,26 @@ def coordinated_activity_status(
         peer_urls=peer_urls,
         discovery_enabled=discovery_enabled,
     )
+    status = client.coordinated_status()
+    primary = os.getenv("BROADCASTIFY_PRIMARY_URL")
+    if primary:
+        from .lan_sync import LanSyncError, normalize_peer_url
+        import requests
+        try:
+            remote = LanArchiveSyncClient(enabled=True, sync_key=client.sync_key,
+                                          connect_timeout=.7, read_timeout=1)._peer_info(normalize_peer_url(primary))
+            sync = remote["reconciliation"]
+            slot = {"available": "ready", "busy": "working"}.get(remote["speaker_slot"], "offline")
+            state = ("sync disabled" if not sync["enabled"] else "retry pending" if sync.get("failures")
+                     else "syncing" if sync["running"] else "connected")
+            status["storage_status"] = (f"Primary NAS: {state} · Speaker worker: {slot}"
+                                        if remote["primary_storage"] else "NAS has not enabled primary storage")
+        except (LanSyncError, ValueError, OSError, requests.RequestException):
+            status["storage_status"] = "Primary NAS offline · Windows is retaining new work"
     emit(
         {
             "type": "coordinated_activity_status",
-            "status": client.coordinated_status(),
+            "status": status,
         }
     )
     return 0
@@ -1821,6 +1837,13 @@ def _analyze_day_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], int, 
         indexed = SemanticIndexer(store, model=DEFAULT_EMBEDDING_MODEL).index_missing(
             feed_id=feed_id, start_date=archive_date, end_date=archive_date)
         report = _day_report(store, feed_id, archive_date)
+    if os.environ.get("BROADCASTIFY_PRIMARY_URL") and (indexed or not complete or force or force_summary):
+        # The transcript may already have reached storage before analysis completed.
+        # Republish just this day; the receiver reuses matching audio by digest.
+        fingerprint = json.loads(transcript.read_bytes()).get("processing_fingerprint")
+        if fingerprint:
+            with PipelineSyncStore(output_dir) as journal:
+                journal.record_result(feed_id, archive_date, fingerprint)
     return report, int(result["incidents"]), indexed
 
 
