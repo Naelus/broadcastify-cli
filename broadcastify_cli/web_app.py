@@ -2302,6 +2302,7 @@ def create_server(
     static_dir = Path(__file__).with_name("web_static").resolve()
     token = secrets.token_urlsafe(32)
     readiness_values, _environment_file = _readiness_environment(work)
+    speaker_spool = readiness_values.get("BROADCASTIFY_SPEAKER_SPOOL")
     configured_advertisement = str(
         readiness_values.get("BROADCASTIFY_LAN_ADVERTISE_URL") or ""
     ).strip()
@@ -2491,9 +2492,8 @@ def create_server(
                 self._require_lan_access()
                 info = state.lan_catalog.info()
                 info["primary_storage"] = bool(state.master_client and state.master_client.primary_storage)
-                spool = readiness_values.get("BROADCASTIFY_SPEAKER_SPOOL")
-                if info["primary_storage"] and spool:
-                    info["speaker_slot"] = nas_speech.status(Path(spool), "0" * 64)["state"]
+                if info["primary_storage"] and speaker_spool:
+                    info["speaker_slot"] = nas_speech.status(Path(speaker_spool), "0" * 64)["state"]
                 info["scheduler"] = state.scheduler.status()
                 info["reconciliation"] = state.lan_reconciler.status()
                 self._json(HTTPStatus.OK, info)
@@ -3624,7 +3624,7 @@ def create_server(
 
         def _speaker_request(self, path: str, *, upload: bool) -> None:
             self._require_lan_access()
-            configured = readiness_values.get("BROADCASTIFY_SPEAKER_SPOOL")
+            configured = speaker_spool
             client = state.master_client
             if (not configured or not client or not client.primary_storage
                     or self.client_address[0] != urlparse(client.master_url).hostname
