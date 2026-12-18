@@ -4,7 +4,7 @@ import os
 import sys
 import time
 from contextlib import nullcontext
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1034,7 +1034,7 @@ def test_analysis_day_list_uses_retained_revision_state(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    database, audio, _transcript, _archive_date, _incident_id = (
+    database, audio, _transcript, archive_date, _incident_id = (
         _analyzed_worker_day(tmp_path)
     )
     emitted: list[dict[str, object]] = []
@@ -1045,11 +1045,14 @@ def test_analysis_day_list_uses_retained_revision_state(
     current = emitted[-1]["days"][0]  # type: ignore[index]
     assert current["analysis_current"] is True
     assert current["incident_count"] == 1
+    next_day = archive_date + timedelta(days=1)
+    assert analysis_days("90001", next_day, next_day) == 0
+    assert emitted[-1]["days"] == []
 
     audio.write_bytes(b"refreshed combined audio")
     future = time.time() + 10
     os.utime(audio, (future, future))
-    assert analysis_days("90001") == 0
+    assert analysis_days("90001", archive_date, archive_date) == 0
     stale = emitted[-1]["days"][0]  # type: ignore[index]
     assert stale["analysis_current"] is False
     assert stale["analysis_update_required"] is True

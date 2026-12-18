@@ -4417,7 +4417,8 @@ public sealed partial class MainWindow : Window
             using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(2));
             var result = await _worker.ListLibraryAsync(
                 outputDirectory,
-                cancellation.Token);
+                cancellation.Token,
+                background, workflowOnly);
             if (_windowClosed || _libraryMutationBusy
                 || !string.Equals(outputDirectory, PersistedOutputDirectory(), StringComparison.OrdinalIgnoreCase))
             {
@@ -6722,7 +6723,7 @@ public sealed partial class MainWindow : Window
                 _activePipelineFeedIds.Clear();
                 JobProgress.IsIndeterminate = false;
                 SetPipelineBusy(false);
-                await RefreshLibraryAsync();
+                await RefreshLibraryAsync(background: true);
                 await RefreshArchiveQuotaStatusAsync();
             }
             _checkingFeedSchedule = false;
@@ -7360,7 +7361,9 @@ public sealed partial class MainWindow : Window
             {
                 var savedAnalysisDays = await _worker.ListAnalysisDaysAsync(
                     request.FeedId,
-                    cancellationToken);
+                    cancellationToken,
+                    transcriptDays.Select(day => day.ArchiveDate).Min(StringComparer.Ordinal),
+                    transcriptDays.Select(day => day.ArchiveDate).Max(StringComparer.Ordinal));
                 var currentAnalysisDates = savedAnalysisDays
                     .Where(day => day.AnalysisCurrent
                         && !day.AnalysisUpdateRequired
@@ -7444,6 +7447,7 @@ public sealed partial class MainWindow : Window
         if (transcriptDays.Count == 0)
         {
             AppendLog("No completed transcripts were available for analysis.");
+            return;
         }
         if (latestReport is not null)
         {

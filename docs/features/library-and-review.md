@@ -283,12 +283,17 @@ also hide finish times; estimates older than two minutes are treated as stale.
 An estimate only describes remaining planned work and never determines whether
 a feed-day or saved evidence is complete.
 
-The whole-library estimate reuses verified historical days in memory while
-their source files, transcript and indexed state are unchanged. It rechecks
+The whole-library estimate and automatic Windows Library display refreshes
+reuse verified historical days in memory while their source files, transcript
+and indexed state are unchanged. Windows keeps the display snapshot in the
+app and passes it only over the private worker pipe, never on disk or over
+the LAN. A manual refresh starts from scratch. Each automatic refresh checks
 today, the previous two days and unfinished work on every refresh. Database
 changes (including an active SQLite write-ahead log) force a recount, and the
-estimate drops its cached checks after one hour or a restart. Review, recovery,
+display drops its cached checks after one hour or a restart. Review, recovery,
 acquisition and processing continue to check the underlying evidence directly.
+The post-transcription check is bounded by the returned transcript dates;
+a handoff with no completed transcript does not reload the review list.
 
 Completing one day's analysis indexes only that feed-day. Asking a question
 indexes only the question-ready dates in the selected feed/range. Cached index

@@ -15,6 +15,7 @@ internal sealed partial class WorkerClient
     private Process? _lanNodeProcess;
     private string _lanNodeConfiguration = "";
     private string _libraryDirectory = "";
+    private string _libraryDisplaySnapshot = "{}";
     private int _lanNodePort;
     private int _lanNodeShutdown;
 
@@ -482,24 +483,32 @@ internal sealed partial class WorkerClient
 
     public async Task<LibraryResponse> ListLibraryAsync(
         string outputDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool background = false,
+        bool workflowOnly = false)
     {
         LibraryResponse? result = null;
+        string snapshot = "{}";
         await RunWorkerAsync(
             [
                 "-m", "broadcastify_cli.worker", "library",
                 "--output-dir", string.IsNullOrWhiteSpace(outputDirectory) ? "archives" : outputDirectory,
+                "--display", workflowOnly ? "workflow" : "full",
             ],
-            null,
+            // Explicit refreshes and operation planning always start from scratch.
+            background ? _libraryDisplaySnapshot : "{}",
             message =>
             {
                 if (message.TryGetProperty("type", out var type)
                     && type.GetString() == "library_days")
                 {
                     result = message.Deserialize<LibraryResponse>(JsonOptions);
+                    if (message.TryGetProperty("display_snapshot", out var retained))
+                        snapshot = retained.GetRawText();
                 }
             },
             cancellationToken);
+        _libraryDisplaySnapshot = snapshot;
         return result ?? new LibraryResponse();
     }
 
@@ -686,7 +695,9 @@ internal sealed partial class WorkerClient
 
     public async Task<IReadOnlyList<AnalysisDay>> ListAnalysisDaysAsync(
         string? feedId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? startDate = null,
+        string? endDate = null)
     {
         List<AnalysisDay>? days = null;
         var arguments = new List<string> { "-m", "broadcastify_cli.worker", "analysis-days" };
@@ -695,6 +706,8 @@ internal sealed partial class WorkerClient
             arguments.Add("--feed-id");
             arguments.Add(feedId.Trim());
         }
+        if (!string.IsNullOrEmpty(startDate) && !string.IsNullOrEmpty(endDate))
+            arguments.AddRange(["--start-date", startDate, "--end-date", endDate]);
         await RunWorkerAsync(
             arguments,
             null,

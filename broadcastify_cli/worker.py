@@ -80,6 +80,7 @@ from .quota import archive_request_ledger, normalize_account_profile_id
 from .geography import CENSUS_ZCTA_YEAR, ZipCentroidCatalog
 from .jobs import JobRunner
 from .library import (
+    LibraryEstimateCache,
     LocalProcessingRequest,
     build_archive_question_coverage,
     build_library_feed_coverage,
@@ -1470,15 +1471,17 @@ def profile_self_test(payload: dict[str, Any] | None = None) -> int:
     return 0
 
 
-def analysis_days(feed_id: str | None) -> int:
+def analysis_days(feed_id: str | None, start_date: date | None = None, end_date: date | None = None) -> int:
     with AnalysisStore(DEFAULT_DATABASE) as store:
-        days = store.list_days(feed_id)
+        days = store.list_days(feed_id, start_date=start_date, end_date=end_date)
     states = {
         (str(value["feed_id"]), str(value["archive_date"])): value
         for value in scan_local_library(
             DEFAULT_DATABASE.parent,
             DEFAULT_DATABASE,
             feed_id=feed_id,
+            start_date=start_date,
+            end_date=end_date,
         )
     }
     for day in days:
@@ -1508,18 +1511,25 @@ def analysis_days(feed_id: str | None) -> int:
     return 0
 
 
-def library_days(output_dir: str) -> int:
-    days = scan_local_library(Path(output_dir), DEFAULT_DATABASE)
+def library_days(output_dir: str, display: str | None = None) -> int:
+    # Only WinUI's display worker sends a prior snapshot over its private pipe.
+    cache = LibraryEstimateCache.from_display_snapshot(json.load(sys.stdin)) if display else None
+    days = scan_local_library(Path(output_dir), DEFAULT_DATABASE, _estimate_cache=cache)
     with AnalysisStore(DEFAULT_DATABASE) as store:
         schedules = store.list_feed_schedules()
         catchups = store.list_library_catchups()
+    result = {"type": "library_days", "workflow": build_library_workflow(days, schedules, catchups)}
+    if cache is not None:
+        result["display_snapshot"] = cache.display_snapshot()
+    if display == "workflow":
+        emit(result)
+        return 0
     feeds = build_library_feed_coverage(days, schedules, catchups)
     emit(
         {
-            "type": "library_days",
+            **result,
             "days": days,
             "feeds": feeds,
-            "workflow": build_library_workflow(days, schedules, catchups),
             "summary": {
                 "feed_count": len(feeds),
                 "day_count": len(days),
@@ -2272,6 +2282,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("profile-self-test")
     library = subparsers.add_parser("library")
     library.add_argument("--output-dir", default="archives")
+    library.add_argument("--display", choices=("workflow", "full"))
     resume_library = subparsers.add_parser("library-resume-plan")
     resume_library.add_argument("--output-dir", default="archives")
     resume_library.add_argument("--feed-id", default="")
@@ -2288,6 +2299,8 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("continue-local")
     days = subparsers.add_parser("analysis-days")
     days.add_argument("--feed-id")
+    days.add_argument("--start-date", type=date.fromisoformat)
+    days.add_argument("--end-date", type=date.fromisoformat)
     report = subparsers.add_parser("report-day")
     report.add_argument("--feed-id", required=True)
     report.add_argument("--date", required=True)
@@ -2451,7 +2464,7 @@ def main() -> int:
         if arguments.command == "profile-self-test":
             return profile_self_test()
         if arguments.command == "library":
-            return library_days(arguments.output_dir)
+            return library_days(arguments.output_dir, arguments.display)
         if arguments.command == "library-resume-plan":
             return library_resume_plan(
                 arguments.output_dir,
@@ -2473,7 +2486,7 @@ def main() -> int:
         if arguments.command == "continue-local":
             return continue_local_day()
         if arguments.command == "analysis-days":
-            return analysis_days(arguments.feed_id)
+            return analysis_days(arguments.feed_id, arguments.start_date, arguments.end_date)
         if arguments.command == "report-day":
             return report_day(arguments.feed_id, arguments.date)
         if arguments.command == "report-activity":

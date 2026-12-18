@@ -1,8 +1,8 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.108"
+  #define MyAppVersion "0.4.109"
 #endif
 #ifndef MyAppVersionNumeric
-  #define MyAppVersionNumeric "0.4.108.0"
+  #define MyAppVersionNumeric "0.4.109.0"
 #endif
 #ifndef SourceDir
   #error SourceDir must point to the prepared Windows application directory.

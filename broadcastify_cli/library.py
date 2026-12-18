@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1578,12 +1579,32 @@ def _state_for_day(
 
 @dataclass
 class LibraryEstimateCache:
-    """Owned by one ETA worker. Never used by acquisition, review or resume."""
+    """Display only. Never used by acquisition, review or resume."""
 
     revision: tuple | None = None
     indexed: dict[tuple[str, date], dict[str, Any]] = field(default_factory=dict)
-    complete: dict[Path, tuple[tuple, dict[str, Any]]] = field(default_factory=dict)
+    complete: dict[Path, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     checked_at: float = field(default_factory=time.monotonic)
+
+    def display_snapshot(self) -> dict:
+        """Private WinUI pipe: hold across short-lived workers, never on disk or LAN."""
+        return {
+            "at": self.checked_at, "revision": self.revision,
+            "rows": list(self.indexed.values()) if self.revision else [],
+            "complete": {str(path): entry for path, entry in self.complete.items()},
+        }
+
+    @classmethod
+    def from_display_snapshot(cls, snapshot: dict) -> LibraryEstimateCache:
+        if not snapshot or not 0 <= time.monotonic() - snapshot["at"] < 3600:
+            return cls()
+        return cls(
+            checked_at=snapshot["at"],
+            revision=tuple(snapshot["revision"]) if snapshot["revision"] else None,
+            indexed={(str(row["feed_id"]), date.fromisoformat(row["archive_date"])): row
+                     for row in snapshot["rows"]},
+            complete={Path(path): (stamp, day) for path, (stamp, day) in snapshot["complete"].items()},
+        )
 
     def database_revision(self, database: Path) -> tuple | None:
         # A live WAL can contain commits not reflected in the main file.
@@ -1598,12 +1619,12 @@ class LibraryEstimateCache:
             wal = database.with_name(database.name + "-wal")
             if wal.exists() and wal.stat().st_size:
                 return None
-            return (database, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            return (str(database.resolve()), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         except OSError:
             return None
 
 
-def _estimate_day_stamp(directory: Path, stored: dict[str, Any]) -> tuple | None:
+def _estimate_day_stamp(directory: Path, stored: dict[str, Any]) -> str | None:
     """Cheap invalidation for display estimates only, never a completion proof."""
     try:
         transcript = Path(stored["transcript_path"])
@@ -1613,14 +1634,21 @@ def _estimate_day_stamp(directory: Path, stored: dict[str, Any]) -> tuple | None
                 or (stored.get("manifest_path") and Path(stored["manifest_path"]) != directory / f"{stem}.manifest.json")):
             return None  # External/legacy layouts need the normal evidence checks.
         info = transcript.stat()
-        with os.scandir(directory) as entries:
-            files = []
-            for entry in entries:
-                if entry.name.lower().endswith((".mp3", ".json")):
-                    stat = entry.stat()
-                    files.append((entry.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-            files.sort()
-        return (stored, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, files)
+        files = []
+        # NTFS may settle the parent directory's timestamp after the first
+        # scan. Compare the files themselves, including transcript sidecars.
+        for folder in (directory, transcript.parent):
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        return None
+                    if entry.is_file(follow_symlinks=False):
+                        stat = entry.stat(follow_symlinks=False)
+                        files.append((folder.name, entry.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        files.sort()
+        # Don't send every historical file's metadata back through the UI pipe.
+        inputs = (stored, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, files)
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     except (OSError, KeyError, TypeError):
         return None
 

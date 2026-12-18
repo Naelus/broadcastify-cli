@@ -20,8 +20,11 @@ from tests.e2e.test_product_workflows import _retained_analyzed_day
 pytestmark = pytest.mark.usefixtures("fast_server_shutdown")
 
 
-def test_idle_estimate_reuses_only_unchanged_finished_days(tmp_path, monkeypatch):
+def test_idle_estimate_reuses_only_unchanged_finished_days(tmp_path, monkeypatch, capsys):
+    import io
+    import sys
     from pathlib import Path
+    from broadcastify_cli import worker
     from broadcastify_cli.library import LibraryEstimateCache, scan_local_library
 
     root = tmp_path / "library"
@@ -36,6 +39,15 @@ def test_idle_estimate_reuses_only_unchanged_finished_days(tmp_path, monkeypatch
 
     initial = estimate()
     assert initial["is_complete"]
+    monkeypatch.setattr(worker, "DEFAULT_DATABASE", database)
+    snapshot = json.dumps(cache.display_snapshot())
+
+    def desktop(mode):
+        # WinUI carries only JSON across the short-lived worker boundary.
+        monkeypatch.setattr(sys, "stdin", io.StringIO(snapshot))
+        worker.library_days(str(root), mode)
+        return json.loads(capsys.readouterr().out)
+
     original_open = Path.open
     with monkeypatch.context() as guard:
         def no_reread(path, *args, **kwargs):
@@ -44,17 +56,21 @@ def test_idle_estimate_reuses_only_unchanged_finished_days(tmp_path, monkeypatch
             return original_open(path, *args, **kwargs)
         guard.setattr(Path, "open", no_reread)
         assert estimate() == initial
+        assert desktop("full")["days"] == [initial]
+        assert desktop("workflow")["workflow"]["pending_count"] == 0
 
     # A second process can commit to the WAL without touching the main DB.
     with AnalysisStore(database) as writer:
         writer.connection.execute("DELETE FROM embeddings")
         writer.connection.commit()
         assert not estimate()["has_search_index"]
+        assert desktop("workflow")["workflow"]["stage_counts"]["index"] == 1
     _retained_analyzed_day(root, database, "90001", day, location="Main", start_seconds=10)
     assert estimate()["is_complete"]
     original = transcript.read_bytes()
     transcript.write_bytes(original + b" ")
     assert estimate()["evidence_update_pending"]
+    assert desktop("full")["days"][0]["evidence_update_pending"]
     transcript.write_bytes(original)
     assert estimate()["is_complete"]
     (audio.parent / f"{day:%Y%m%d}1200-123-90001.mp3").write_bytes(b"new source")
