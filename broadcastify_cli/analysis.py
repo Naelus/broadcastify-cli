@@ -1073,7 +1073,7 @@ class LlamaServerProcess:
         model: str = DEFAULT_LLM_MODEL,
         port: int = 8088,
         context_size: int = 32_768,
-        gpu_layers: int = 999,
+        gpu_layers: int | None = None,
         device: str = "auto",
         log_path: str | Path = "archives/llama-server.log",
         startup_timeout: float = 1_800.0,
@@ -1104,7 +1104,10 @@ class LlamaServerProcess:
         arguments: list[str] = []
         if self.device.lower() != "auto":
             arguments.extend(["--device", self.device])
-        arguments.extend(["--n-gpu-layers", str(self.gpu_layers)])
+        # An explicit layer count disables llama.cpp's memory-aware fitting.
+        # Leave the default unset so the runtime can split weights with RAM.
+        if self.gpu_layers is not None:
+            arguments.extend(["--n-gpu-layers", str(self.gpu_layers)])
         return arguments
 
     def __enter__(self) -> "LlamaServerProcess":
@@ -1129,6 +1132,10 @@ class LlamaServerProcess:
             os.environ.copy(), self.log_path.parent / ".runtime"
         )
         environment = prepare_llama_loader_environment(environment, executable)
+        if self.device != "cpu" and self.gpu_layers is None:
+            # Leave room for display clients and other GPU work. Older servers
+            # ignore this setting; respect an operator's explicit fit margin.
+            environment.setdefault("LLAMA_ARG_FIT_TARGET", "2048")
         self.model_path, self.effective_model = resolve_local_llama_model(self.model)
         model_arguments = (
             ["--model", str(self.model_path)]

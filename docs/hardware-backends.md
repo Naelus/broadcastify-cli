@@ -29,6 +29,10 @@ Refreshing hardware does not download a model or execution provider and never pr
   the 4,096-token budget on the densest sample. These are end-to-end
   extraction comparisons of the tested runtimes, not ground-truth accuracy
   scores or a general model ranking. The alternative is not a dependency.
+- Managed llama.cpp servers leave GPU layer placement automatic. On servers
+  with memory fitting, the default target is 2,048 MiB free per device
+  (`LLAMA_ARG_FIT_TARGET` overrides it). This is a planning margin, not a
+  hard memory limit. Explicit CPU and layer selections still take precedence.
 
 ## Current validation boundary
 

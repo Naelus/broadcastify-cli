@@ -940,6 +940,11 @@ class JobManager:
                     self._execute(job, arguments, payload, profile)
                 if job.status not in WAITING_STATES:
                     break
+                # The native scheduler reads the durable row, not our in-memory
+                # snapshot. Release its model slot before waiting on a new batch.
+                with self._condition:
+                    self._save(job)
+                    self._condition.notify_all()
                 # Keep the saved workflow alive across browser disconnects.
                 # Other jobs and the native downloader may run during this wait.
                 while job.status in WAITING_STATES and not self._closing and not job.cancel_requested:

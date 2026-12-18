@@ -1681,24 +1681,6 @@ def test_scheduled_catch_up_batches_current_community_update_but_processes_older
         end = str(scoped_request["end_date"])
         return [day for day in days if start <= str(day["archive_date"]) <= end]
 
-    def scope_progress(
-        scoped_request: dict[str, object],
-        analyze: bool,
-        requested_at: str,
-        scoped_days: list[dict[str, object]] | None = None,
-    ) -> dict[str, int]:
-        current = scope_days(scoped_request) if scoped_days is None else scoped_days
-        processing = sum(
-            manager._needs_processing(day, scoped_request, analyze)  # noqa: SLF001
-            for day in current
-        )
-        return {
-            "total_days": 2,
-            "ready_days": len(current) - processing,
-            "source_days": 0,
-            "processing_days": processing,
-        }
-
     def execute(
         job: JobRecord,
         arguments: list[str],
@@ -1713,9 +1695,7 @@ def test_scheduled_catch_up_batches_current_community_update_but_processes_older
         next(day for day in days if day["archive_date"] == target)["has_diarization"] = True
         job.phase_status = "completed"
 
-    monkeypatch.setattr(manager, "_eligible_profiles", lambda job, allow_cached=False: [])
     monkeypatch.setattr(manager, "_scope_days", scope_days)
-    monkeypatch.setattr(manager, "_scope_progress", scope_progress)
     monkeypatch.setattr(manager, "_execute", execute)
     job = JobRecord(
         id="0123456789abcdef",
@@ -1724,12 +1704,28 @@ def test_scheduled_catch_up_batches_current_community_update_but_processes_older
         request={"job": request, "analyze": False},
     )
 
-    manager._catch_up(job, {"job": request, "analyze": False})  # noqa: SLF001
-
-    assert processed == [older_date.isoformat()]
-    assert job.status == "waiting_processing"
-    assert job.finished_at == ""
-    assert "next automatic speaker/transcript update" in job.error
+    # The desktop sees only the shared row. A waiting job must release the
+    # model slot there, too, before the next processing window opens.
+    try:
+        with manager._condition:
+            manager._jobs[job.id] = job
+            manager._launch(job)
+            assert manager._condition.wait_for(
+                lambda: (manager.shared.get(job.id) or {}).get("status") == "waiting_processing",
+                timeout=3,
+            )
+        assert processed == [older_date.isoformat()]
+        assert manager.status()["active"] is None
+        assert manager.shared.get(job.id)["scope_progress"]["ready_days"] == 1
+        days[1].pop("automatic_processing_not_before")
+        manager.action(job.id, "resume")
+        with manager._condition:
+            assert manager._condition.wait_for(
+                lambda: manager.shared.get(job.id)["status"] == "completed", timeout=3
+            )
+        assert processed == [older_date.isoformat(), current_date.isoformat()]
+    finally:
+        manager.close()
 
 
 @pytest.mark.parametrize("command", ["run-area", "run-scheduled"])
