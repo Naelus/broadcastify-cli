@@ -914,7 +914,13 @@ class AnalysisStore:
             )
             not_before = next_check.isoformat(timespec="seconds")
         elif status == "deferred":
-            not_before = (current + timedelta(minutes=5)).isoformat(timespec="seconds")
+            # When only a growing-day batch remains, don't re-audit the
+            # archive every five minutes. Still wake for the next source
+            # check, or sooner if the batch itself becomes eligible.
+            batch_due = self._utc_value(next_request_at)
+            retry = (min(batch_due, current + FEED_SCHEDULE_SOURCE_RECHECK)
+                     if batch_due and batch_due > current else current + timedelta(minutes=5))
+            not_before = retry.isoformat(timespec="seconds")
         elif status == "failed":
             not_before = (current + FEED_SCHEDULE_FAILURE_RECHECK).isoformat(
                 timespec="seconds"
@@ -1639,9 +1645,24 @@ class AnalysisStore:
         window_index: int,
         window_fingerprint: str,
     ) -> list[dict[str, Any]] | None:
+        match = self.find_analysis_window_checkpoint(
+            day_id, model, prompt_version, transcript_sha256, window_index, window_fingerprint
+        )
+        return match[1] if match else None
+
+    def find_analysis_window_checkpoint(
+        self,
+        day_id: int,
+        model: str,
+        prompt_version: str,
+        transcript_sha256: str,
+        window_index: int,
+        window_fingerprint: str,
+    ) -> tuple[str, list[dict[str, Any]]] | None:
+        """Return the revision as well as the incidents, including empty windows."""
         row = self.connection.execute(
             """
-            SELECT incidents_json FROM analysis_window_checkpoints
+            SELECT transcript_sha256, incidents_json FROM analysis_window_checkpoints
             WHERE day_id=? AND model=? AND prompt_version=?
               AND window_index=? AND window_fingerprint=?
             ORDER BY
@@ -1668,7 +1689,7 @@ class AnalysisStore:
             isinstance(item, dict) for item in value
         ):
             return None
-        return value
+        return str(row["transcript_sha256"]), value
 
     def save_analysis_window_checkpoint(
         self,

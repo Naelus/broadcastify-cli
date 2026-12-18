@@ -4,8 +4,10 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -154,8 +156,10 @@ def cached_archives_for_ids(
     day_directory: str | Path,
     feed_id: str,
     archive_ids: Sequence[str],
+    *,
+    entries: Mapping[str, os.DirEntry[str]] | None = None,
 ) -> list[Path | None]:
-    """Resolve a batch against one index read, rechecking every retained file."""
+    """Resolve a batch against one index and, if supplied, this scan's directory entries."""
 
     if not archive_ids:
         return []
@@ -163,13 +167,22 @@ def cached_archives_for_ids(
     archives = _load_index(day, feed_id)["archives"]
     # Keep this snapshot local to the operation. Persisting it across calls
     # would hide index repairs or refreshed audio during a resumed download.
-    return [_cached_archive_from_index(day, archives, str(value)) for value in archive_ids]
+    counts = Counter(str(row.get("filename") or "") for row in archives.values() if isinstance(row, dict))
+    if entries is None and os.name == "nt" and len(archive_ids) > 1:
+        try:
+            with os.scandir(day) as items:
+                entries = {item.name: item for item in items}
+        except OSError:
+            pass  # Fall back to individual file checks.
+    return [_cached_archive_from_index(day, archives, str(value), entries, counts) for value in archive_ids]
 
 
 def _cached_archive_from_index(
     day: Path,
     archives: Mapping[str, Any],
     archive_id: str,
+    entries: Mapping[str, os.DirEntry[str]] | None,
+    counts: Mapping[str, int],
 ) -> Path | None:
     raw = archives.get(archive_id)
     if not isinstance(raw, dict):
@@ -177,18 +190,14 @@ def _cached_archive_from_index(
     filename = str(raw.get("filename") or "")
     if not filename or Path(filename).name != filename:
         return None
-    if _canonical_archive_id_for_filename(archives, filename) != archive_id:
+    if counts[filename] > 1 and _canonical_archive_id_for_filename(archives, filename) != archive_id:
         return None
     candidate = day / filename
     try:
         expected_size = int(raw.get("size") or 0)
-        actual_size = candidate.stat().st_size
-        if (
-            candidate.is_symlink()
-            or not candidate.is_file()
-            or expected_size <= 0
-            or actual_size != expected_size
-        ):
+        entry = entries.get(filename) if entries is not None else None
+        info = entry.stat(follow_symlinks=False) if entry is not None else candidate.lstat()
+        if not stat.S_ISREG(info.st_mode) or expected_size <= 0 or info.st_size != expected_size:
             return None
     except (OSError, TypeError, ValueError):
         return None

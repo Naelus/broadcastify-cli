@@ -12,7 +12,9 @@ import sys
 import tempfile
 import time
 import warnings
+from bisect import bisect_left, bisect_right
 from collections import Counter
+from itertools import accumulate
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -101,6 +103,24 @@ def speaker_for_interval(
     if nearest_distance <= max_nearest_distance:
         return nearest_speaker
     return best_speaker
+
+
+class _SpeakerIndex:
+    """Narrow each word to possible overlaps and nearby speakers, in original order."""
+
+    def __init__(self, turns: Sequence[SpeakerTurn]) -> None:
+        self.turns = turns
+        # Ends need not be sorted: a short reply can nest within a long
+        # transmission. Prefix maxima and suffix minima preserve ties even
+        # for out-of-order cached turns.
+        self.ends = list(accumulate((turn.end for turn in turns), max))
+        self.starts = list(accumulate((turn.start for turn in reversed(turns)), min))[::-1]
+
+    def lookup(self, start: float, end: float) -> str | None:
+        margin = 0.5
+        first = bisect_left(self.ends, min(start, end) - margin)
+        stop = bisect_right(self.starts, max(start, end) + margin)
+        return speaker_for_interval(start, end, self.turns[first:stop], margin)
 
 
 def group_words(
@@ -555,6 +575,24 @@ class _SpeechPrefix:
             label = f"T{int(self.through)}:{item.speaker}" if item.speaker else None
             yield replace(item, start=max(self.through, item.start + self.offset),
                           end=item.end + self.offset, speaker=label)
+
+
+def _decode_speech_tail(ffmpeg: str, path: Path, offset: float):
+    import numpy as np
+
+    # Match the old 24-bit FLAC (s32) -> PyAV s16 conversion, including
+    # rounding. Converting the floating-point MP3 decode straight to s16
+    # would change low bits and can alter Whisper's word choices.
+    pcm = subprocess.run([
+        ffmpeg, "-nostdin", "-loglevel", "error", "-ss", str(offset),
+        "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+        "-af", "aformat=sample_fmts=s32", "-f", "s16le", "pipe:1",
+    ], check=True, capture_output=True).stdout
+    if not pcm:
+        raise RuntimeError("No speech samples were decoded from the updated recording.")
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+    samples /= 32768.0
+    return samples
 
 
 def _speech_prefix(
@@ -1027,14 +1065,30 @@ class LocalTranscriber:
             signature = _combined_source_signature(audio_path)
         prefix = _speech_prefix(json_path, signature, self.processing_fingerprint)
         stamp = audio_path.stat()
-        if prefix is None or not find_ffmpeg():
+        ffmpeg = find_ffmpeg() if prefix else None
+        if not ffmpeg:
+            prefix = None
+        if not (
+            self.diarize and prepared and self.diarization_engine == COMMUNITY_DIARIZATION_ENGINE
+            and (self.min_speakers, self.max_speakers) == (2, 8)
+            and prepared.offset == (prefix.offset if prefix else 0.0)
+            and prepared.audio_sha256 == stable_file_sha256(audio_path)
+        ):
+            prepared = None
+        if not prefix or not ffmpeg:
             return self._recognize(audio_path, audio_path, progress, signature, None, stamp, prepared)
+        if progress:
+            progress(f"Reusing {format_timestamp(prefix.through)} of verified speech; processing the changed tail")
+        seconds = audio_seconds(audio_path) - prefix.offset
+        if (not self.diarize or prepared) and 0 < seconds <= 3 * 3600:
+            # Whisper already consumes a float array. When no local speaker
+            # engine needs a file, skip encoding a FLAC just to decode it.
+            samples = _decode_speech_tail(ffmpeg, audio_path, prefix.offset)
+            return self._recognize(audio_path, audio_path, progress, signature, prefix, stamp, prepared, samples)
         with tempfile.TemporaryDirectory(prefix="speech-tail-") as work:
             tail = Path(work) / "tail.flac"
-            if progress:
-                progress(f"Reusing {format_timestamp(prefix.through)} of verified speech; processing the changed tail")
             subprocess.run([
-                str(find_ffmpeg()), "-nostdin", "-loglevel", "error", "-ss", str(prefix.offset),
+                ffmpeg, "-nostdin", "-loglevel", "error", "-ss", str(prefix.offset),
                 "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000", str(tail),
             ], check=True, capture_output=True)
             return self._recognize(audio_path, tail, progress, signature, prefix, stamp, prepared)
@@ -1042,20 +1096,14 @@ class LocalTranscriber:
     def _recognize(
         self, audio_path: Path, inference_path: Path, progress: Callable[[str], None] | None,
         signature: dict[str, Any] | None, prefix: _SpeechPrefix | None, stamp: os.stat_result,
-        prepared: PreparedSpeakers | None,
+        prepared: PreparedSpeakers | None, samples: Any = None,
     ) -> Path:
         transcript_dir = audio_path.parent / "transcripts"
         json_path = transcript_dir / f"{audio_path.stem}.json"
         txt_path = json_path.with_suffix(".txt")
         if self.diarize and progress:
             progress(f"Preparing diarization for {audio_path.name}")
-        use_nas = bool(
-            self.diarize and prepared and self.diarization_engine == COMMUNITY_DIARIZATION_ENGINE
-            and (self.min_speakers, self.max_speakers) == (2, 8)
-            and prepared.offset == (prefix.offset if prefix else 0.0)
-            and prepared.audio_sha256 == stable_file_sha256(audio_path)
-        )
-        if use_nas and prepared:
+        if prepared:
             turns = prepared.turns
             self._diarization_details = {"execution": "nas-cpu", "elapsed_seconds": prepared.elapsed}
             if progress:
@@ -1069,7 +1117,9 @@ class LocalTranscriber:
             # allocator. Release unused speaker workspace before ASR competes
             # for that VRAM; live model tensors remain allocated.
             torch.cuda.empty_cache()
-        with measure("transcribe", audio_seconds(inference_path), audio_path.parent.name) as timing:
+        speakers = _SpeakerIndex(turns)
+        seconds = len(samples) / 16_000 if samples is not None else audio_seconds(inference_path)
+        with measure("transcribe", seconds, audio_path.parent.name) as timing:
             words: list[TranscriptWord] = []
             fallback_segments: list[TranscriptSegment] = []
             language = "en"
@@ -1118,8 +1168,8 @@ class LocalTranscriber:
                             start=float(word.start),
                             end=float(word.end),
                             text=str(word.text),
-                            speaker=speaker_for_interval(
-                                float(word.start), float(word.end), turns
+                            speaker=speakers.lookup(
+                                float(word.start), float(word.end)
                             ),
                         )
                     )
@@ -1129,8 +1179,8 @@ class LocalTranscriber:
                             start=float(segment.start),
                             end=float(segment.end),
                             text=str(segment.text).strip(),
-                            speaker=speaker_for_interval(
-                                float(segment.start), float(segment.end), turns
+                            speaker=speakers.lookup(
+                                float(segment.start), float(segment.end)
                             ),
                         )
                     )
@@ -1149,7 +1199,9 @@ class LocalTranscriber:
                 if self._batched:
                     transcribe_args["batch_size"] = self.batch_size
                 assert self._asr is not None
-                raw_segments, info = self._asr.transcribe(str(inference_path), **transcribe_args)
+                raw_segments, info = self._asr.transcribe(
+                    samples if samples is not None else str(inference_path), **transcribe_args
+                )
                 language = getattr(info, "language", "en")
                 language_probability = getattr(info, "language_probability", None)
                 duration = getattr(info, "duration", None)
@@ -1161,8 +1213,8 @@ class LocalTranscriber:
                     for word in segment_words:
                         if word.start is None or word.end is None:
                             continue
-                        speaker = speaker_for_interval(
-                            float(word.start), float(word.end), turns
+                        speaker = speakers.lookup(
+                            float(word.start), float(word.end)
                         )
                         words.append(
                             TranscriptWord(
@@ -1180,8 +1232,8 @@ class LocalTranscriber:
                                 start=float(segment.start),
                                 end=float(segment.end),
                                 text=segment_text,
-                                speaker=speaker_for_interval(
-                                    float(segment.start), float(segment.end), turns
+                                speaker=speakers.lookup(
+                                    float(segment.start), float(segment.end)
                                 ),
                             )
                         )
@@ -1275,7 +1327,7 @@ class LocalTranscriber:
                     if self.diarize
                     else None
                 ),
-                "diarization_device": "nas-cpu" if use_nas else self.diarization_device,
+                "diarization_device": "nas-cpu" if prepared else self.diarization_device,
                 "diarization_metadata": (
                     dict(getattr(self, "_diarization_details", {}))
                     if self.diarize
@@ -1296,7 +1348,7 @@ class LocalTranscriber:
             if signature:
                 payload["source_signature"] = signature
                 payload["resume_digest"] = _resume_digest(payload)
-            if (prefix or use_nas) and self.diarize:
+            if (prefix or prepared) and self.diarize:
                 self._save_diarization_cache(audio_path, turns)
             json_temp = json_path.with_suffix(json_path.suffix + ".tmp")
             txt_temp = txt_path.with_suffix(txt_path.suffix + ".tmp")
@@ -1344,15 +1396,15 @@ class LocalTranscriber:
         if progress:
             progress(f"Adding speaker labels to {audio_path.name}")
         turns = self._diarize(audio_path, progress=progress)
+        speakers = _SpeakerIndex(turns)
         words = [
             TranscriptWord(
                 start=float(value.get("start", 0.0)),
                 end=float(value.get("end", value.get("start", 0.0))),
                 text=str(value.get("text") or ""),
-                speaker=speaker_for_interval(
+                speaker=speakers.lookup(
                     float(value.get("start", 0.0)),
                     float(value.get("end", value.get("start", 0.0))),
-                    turns,
                 ),
             )
             for value in raw_words
@@ -1366,10 +1418,9 @@ class LocalTranscriber:
                     start=float(value.get("start", 0.0)),
                     end=float(value.get("end", value.get("start", 0.0))),
                     text=str(value.get("text") or "").strip(),
-                    speaker=speaker_for_interval(
+                    speaker=speakers.lookup(
                         float(value.get("start", 0.0)),
                         float(value.get("end", value.get("start", 0.0))),
-                        turns,
                     ),
                 )
                 for value in raw_segments

@@ -602,6 +602,8 @@ def test_scheduled_acquisition_reuses_sources_and_refreshes_only_due_listings(
 ) -> None:
     feed_id = "90001"
     today = date.today()
+    from broadcastify_cli.worker import _check_schedule_sources
+
     days = [today - timedelta(days=offset) for offset in range(4)]
     for offset, archive_date in enumerate(days):
         day_dir = tmp_path / feed_id / archive_date.strftime("%Y%m%d")
@@ -651,12 +653,18 @@ def test_scheduled_acquisition_reuses_sources_and_refreshes_only_due_listings(
         monkeypatch.setattr(client, "authenticate", lambda: authentications.append(True))
         monkeypatch.setattr(client, "get_archive_ids", list_archives)
         monkeypatch.setattr(client.session, "request", forbidden)
+        claim = {"feed_id": feed_id, "due_date": today.isoformat(), "enabled": True,
+                 "job": {"output_dir": str(tmp_path), "start_date": days[-1].isoformat()}}
+        _check_schedule_sources(claim, [claim])
+        assert claim["verified_history"] and not claim["verified_recent_feeds"]
         first = JobRunner(request, client=client).run()
         assert listings == [today, today, days[1], days[2]]
         assert first["completed_days"] == 4
         assert first["missing_days"] == []
         listings.clear()
         authentications.clear()
+        _check_schedule_sources(claim, [claim])
+        assert claim["verified_recent_feeds"] == [feed_id]
         second = JobRunner(request, client=client).run()
         assert second["completed_days"] == 4
         assert listings == authentications == []
@@ -693,6 +701,9 @@ def test_scheduled_acquisition_reuses_sources_and_refreshes_only_due_listings(
         assert third["completed_days"] == 4
         assert listings == [yesterday]
         assert len(downloaded) == 1 and downloaded[0].read_bytes() == b"late published source"
+        downloaded[0].write_bytes(b"truncated")
+        _check_schedule_sources(claim, [claim])
+        assert not claim["verified_recent_feeds"]
 
 
 def test_lan_source_reuse_is_interleaved_with_each_backlog_day(

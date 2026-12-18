@@ -262,6 +262,25 @@ class _ActiveSpeakerEmbedding:
     def __getattr__(self, name):
         return getattr(self.embedding, name)
 
+    def _embed(self, waveforms, masks):
+        """Reuse identical adjacent crops, never the speaker-specific pooling."""
+        import torch
+
+        # Community-1 supplies each chunk once per local speaker. Only
+        # equal samples may share the filter bank and ResNet frame pass.
+        keep = [0]
+        expand = [0]
+        for i in range(1, len(waveforms)):
+            if not torch.equal(waveforms[i - 1], waveforms[i]):
+                keep.append(i)
+            expand.append(len(keep) - 1)
+        if len(keep) == len(waveforms):
+            return self.embedding(waveforms, masks=masks)
+        with torch.inference_mode():
+            model = self.embedding.model_
+            frames = model.forward_frames(waveforms[keep])
+            return model.forward_embedding(frames[expand], weights=masks).numpy()
+
     def __call__(self, waveforms, masks=None):
         import numpy as np
         if masks is None or masks.ndim != 2 or masks.device.type != "cpu":
@@ -269,13 +288,13 @@ class _ActiveSpeakerEmbedding:
         active = masks.ne(0).any(dim=1)
         rows = active.numpy()
         if rows.all():
-            return self.embedding(waveforms, masks=masks)
+            return self._embed(waveforms, masks)
         if self.empty is None:
             i = int(np.flatnonzero(~rows)[0])
             self.empty = self.embedding(waveforms[i:i+1], masks=masks[i:i+1])[0]
         output = np.broadcast_to(self.empty, (len(rows), len(self.empty))).copy()
         if rows.any():
-            output[rows] = self.embedding(waveforms[active], masks=masks[active])
+            output[rows] = self._embed(waveforms[active], masks[active])
         return output
 
 
@@ -286,9 +305,15 @@ def _optimize_cpu(pipeline) -> None:
     pool = getattr(getattr(model, "resnet", None), "pool", None)
     if (version("pyannote.audio") == "4.0.7" and type(model).__name__ == "WeSpeakerResNet34"
             and type(pool).__name__ == "TSTP" and not model.training
-            and str(embedding.device) == "cpu"):
-        # One dedicated, offline worker instance only; never change global
-        # pipeline behavior or alter the desktop's CUDA batch shapes.
+            and str(embedding.device) == "cpu"
+            and callable(getattr(model, "forward_frames", None))
+            and callable(getattr(model, "forward_embedding", None))):
+        import torch
+
+        # Only the offline CPU worker. Keep FP32 and the original speaker
+        # masks; favor the convolution layout optimized by oneDNN.
+        if torch.backends.mkldnn.is_available():
+            model.resnet.to(memory_format=torch.channels_last)
         object.__setattr__(pipeline, "_embedding", _ActiveSpeakerEmbedding(embedding))
 
 

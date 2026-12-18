@@ -340,6 +340,8 @@ def decorate_queue(rows, root):
             estimate.update(state=status,message="Finish time waits for resume" if status in {"paused","pausing"} else "No active finish estimate")
         elif status == "scheduled":
             estimate.update(state="scheduled", message="Waiting for the scheduler to start remaining work", next_start_at=row.get("next_start_at"))
+        elif status == "waiting_processing":
+            estimate.update(state="waiting_processing", message="Audio retained; waiting for speaker labels or the next local processing turn")
         elif status == "waiting_quota" or source:
             estimate.update(state="waiting_source",message="Finish time waits for source acquisition" + (" and eligible quota" if status=="waiting_quota" else ""))
         elif not estimate or "as_of" not in estimate:

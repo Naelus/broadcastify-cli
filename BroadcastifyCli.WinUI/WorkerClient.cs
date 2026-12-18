@@ -988,9 +988,22 @@ internal sealed partial class WorkerClient
         CancellationToken cancellationToken,
         string accountProfileId = "default")
     {
-        ArchiveQuotaStatus? status = null;
+        var statuses = await GetArchiveQuotaStatusesAsync(cancellationToken, [accountProfileId]);
+        return statuses.FirstOrDefault();
+    }
+
+    public async Task<List<ArchiveQuotaStatus>> GetArchiveQuotaStatusesAsync(
+        CancellationToken cancellationToken, IReadOnlyList<string> profileIds)
+    {
+        var statuses = new List<ArchiveQuotaStatus>();
+        if (profileIds.Count == 0) return statuses;
+        var arguments = new List<string> { "-m", "broadcastify_cli.worker", "quota-status" };
+        foreach (var profileId in profileIds)
+        {
+            arguments.AddRange(["--profile", CredentialStore.NormalizeProfileId(profileId)]);
+        }
         await RunWorkerAsync(
-            ["-m", "broadcastify_cli.worker", "quota-status"],
+            arguments,
             null,
             message =>
             {
@@ -998,12 +1011,13 @@ internal sealed partial class WorkerClient
                     && type.GetString() == "archive_quota_status"
                     && message.TryGetProperty("status", out var value))
                 {
-                    status = value.Deserialize<ArchiveQuotaStatus>(JsonOptions);
+                    if (value.Deserialize<ArchiveQuotaStatus>(JsonOptions) is { } status)
+                        statuses.Add(status);
                 }
             },
             cancellationToken,
-            AccountProfileEnvironment(accountProfileId));
-        return status;
+            AccountProfileEnvironment(profileIds[0]));
+        return statuses;
     }
 
     public async Task<CoordinatedActivityStatus?> GetCoordinatedActivityStatusAsync(

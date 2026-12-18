@@ -10,7 +10,7 @@ import math
 import time
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from .workfiles import work_file_owner_token
 from .workflow_eta import measure, skip_sample
@@ -229,7 +229,7 @@ def archive_start_from_filename(path: str | Path) -> datetime | None:
 
 
 def combined_output_is_current(
-    output: Path, manifest_path: Path, source_files: list[Path]
+    output: Path, manifest_path: Path, source_files: Sequence[Path | os.DirEntry[str]]
 ) -> bool:
     if not output.is_file() or output.stat().st_size == 0 or not manifest_path.is_file():
         return False
@@ -368,6 +368,177 @@ def _publish_combined_audio(partial: Path, output: Path) -> None:
             time.sleep(COMBINED_PUBLISH_RETRY_SECONDS)
 
 
+def _concat_source(source: Path) -> str:
+    escaped = source.resolve().as_posix().replace("'", "'\\''")
+    return f"file '{escaped}'\n"
+
+
+def _encode_audio(
+    ffmpeg: str, files: Sequence[Path], trims: Sequence[float | None],
+    destination: Path, skip_samples: int = 0,
+) -> None:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".ffconcat", delete=False, encoding="utf-8", newline="\n"
+    ) as plan:
+        plan.write("ffconcat version 1.0\n")
+        for source, duration in zip(files, trims):
+            plan.write(_concat_source(source))
+            if duration is not None:
+                plan.write(f"outpoint {duration:.3f}\nduration {duration:.3f}\n")
+    try:
+        filters = f"atrim=start_sample={skip_samples}," if skip_samples else ""
+        # Raw blocks have independent clocks. Always normalize their audio;
+        # never concatenate provider streams directly for ASR or playback.
+        process = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", plan.name,
+                "-map", "0:a:0", "-af", filters + "asetpts=N/SR/TB",
+                "-ar", "16000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "16k",
+                "-y", str(destination),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if process.returncode != 0:
+            raise AudioCombineError(process.stderr.strip() or "FFmpeg failed to combine audio.")
+        if not destination.is_file() or not destination.stat().st_size:
+            raise AudioCombineError("FFmpeg did not produce a valid combined MP3.")
+    finally:
+        Path(plan.name).unlink(missing_ok=True)
+
+
+# The growing-day fast path only accepts the exact MPEG-2 mono formats we
+# produce and receive. A different encoder/tag layout just takes the normal
+# path. An output frame is 576 samples at 16 kHz and 16 kbit/s.
+_MP3_FRAME_BYTES = 72
+_MP3_FRAME_SECONDS = 576 / 16_000
+_MP3_HEADER_BYTES = 225  # 45 bytes of ID3 and the 180-byte FFmpeg Info frame
+
+
+def _matching_join(old: Path, tail: Path, offset: int) -> int | None:
+    """Find a frame-aligned overlap including both sides of the bit reservoir."""
+    with old.open("rb") as a, tail.open("rb") as b:
+        for handle in (a, b):
+            header = handle.read(_MP3_HEADER_BYTES + 4)
+            if header[58:62] != b"Info" or header[-4:] != b"\xff\xf3\x28\xc4":
+                return None
+        # Compare about one second at a time, allowing the encoder to
+        # warm up. Place the seam inside identical encoded audio.
+        frames = 32
+        a.seek(_MP3_HEADER_BYTES + offset * _MP3_FRAME_BYTES)
+        b.seek(_MP3_HEADER_BYTES)
+        for start in range(0, 3_200, frames):
+            block = b.read(frames * _MP3_FRAME_BYTES)
+            if len(block) != frames * _MP3_FRAME_BYTES:
+                return None
+            if a.read(len(block)) == block:
+                return start + frames // 2
+    return None
+
+
+def _joined_frames_match(
+    old: Path, tail: Path, joined: Path, offset: int, seam: int,
+) -> bool:
+    """Check every packet: even one skipped or duplicated frame invalidates a seek."""
+    if joined.stat().st_size != tail.stat().st_size + offset * _MP3_FRAME_BYTES:
+        return False
+    with joined.open("rb") as result:
+        result.seek(_MP3_HEADER_BYTES)
+        for source, start, length in (
+            (old, 0, (offset + seam) * _MP3_FRAME_BYTES),
+            (tail, seam, tail.stat().st_size - _MP3_HEADER_BYTES - seam * _MP3_FRAME_BYTES),
+        ):
+            with source.open("rb") as expected:
+                expected.seek(_MP3_HEADER_BYTES + start * _MP3_FRAME_BYTES)
+                while length > 0:
+                    chunk = expected.read(min(length, 1024 * 1024))
+                    if not chunk or chunk != result.read(len(chunk)):
+                        return False
+                    length -= len(chunk)
+        return not result.read(1)
+
+
+def _append_verified_audio(
+    ffmpeg: str, files: list[Path], trims: list[float | None], output: Path, destination: Path,
+) -> bool:
+    """Encode only the changed tail of a previously transcribed recording."""
+    from .transcription import stable_file_sha256
+
+    transcript = output.parent / "transcripts" / f"{output.stem}.json"
+    if not output.is_file() or not transcript.is_file():
+        return False
+    try:
+        saved = json.loads(transcript.read_bytes())
+        signature = saved["source_signature"]
+        retained = signature["sources"]
+        if (signature["combined_file"] != output.name
+                or signature["timeline_version"] != MANIFEST_TIMELINE_VERSION
+                or not 3 <= len(retained) < len(files)
+                or saved["audio_sha256"] != stable_file_sha256(output)):
+            return False
+        # Re-encode the old last block because the next publication can
+        # shorten it. Earlier gaps, repairs and nonstandard formats must
+        # never shift the timeline of retained words or evidence clips.
+        cut = len(retained) - 1
+        frames = 0
+        for i, previous in enumerate(retained):
+            path, duration = files[i], trims[i]
+            if (duration is None or duration < 180 or previous["source_file"] != path.name
+                    or path.stat().st_size < duration * 2_000
+                    or previous["source_sha256"] != stable_file_sha256(path)):
+                return False
+            with path.open("rb") as source:
+                if source.read(4) not in (b"\xff\xf3\x20\xc4", b"\xff\xf3\x22\xc4"):
+                    return False
+            if i < cut:
+                if previous["trimmed_duration_seconds"] != duration:
+                    return False
+                frames += math.ceil(duration * 22_050 / 576)
+
+        # FFmpeg trims at packet boundaries. At 22050 -> 16000 Hz exactly
+        # 441 input frames span 320 output frames. Start the tail on that
+        # common clock; otherwise the resampler/encoder phases won't match.
+        with tempfile.TemporaryDirectory(prefix="combine-tail-") as directory:
+            tail = Path(directory) / "tail.mp3"
+            # The MP3 bit reservoir can settle differently depending on the
+            # starting signal. Probe short sections, 11.52 seconds apart on
+            # the common clock, before encoding a potentially multi-hour tail.
+            # All probes end inside the old last block (at least 180 s).
+            for attempt in range(8):
+                skip = (-frames % 441) + attempt * 441
+                offset = (frames + skip) * 320 // 441
+                probe_end = skip * 576 / 22_050 + 32
+                _encode_audio(ffmpeg, [files[cut]], [probe_end], tail, skip * 576)
+                if _matching_join(output, tail, offset) is not None:
+                    break
+            else:
+                return False
+            _encode_audio(ffmpeg, files[cut:], trims[cut:], tail, skip * 576)
+            seam = _matching_join(output, tail, offset)
+            if seam is None:
+                return False
+            plan = Path(directory) / "join.ffconcat"
+            # Select the last included and first retained packet without
+            # rounding a timestamp exactly on their shared boundary.
+            plan.write_text(
+                "ffconcat version 1.0\n"
+                + _concat_source(output)
+                + f"outpoint {(offset + seam) * _MP3_FRAME_SECONDS - 0.010:.6f}\n"
+                + _concat_source(tail)
+                + f"inpoint {seam * _MP3_FRAME_SECONDS + 0.001:.6f}\n",
+                encoding="utf-8", newline="\n",
+            )
+            result = subprocess.run(
+                [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-f", "concat",
+                 "-safe", "0", "-i", str(plan), "-map", "0:a:0", "-c:a", "copy",
+                 "-y", str(destination)],
+                capture_output=True, check=False,
+            )
+            return result.returncode == 0 and _joined_frames_match(output, tail, destination, offset, seam)
+    except (OSError, ValueError, KeyError, TypeError, AudioCombineError):
+        return False
+
+
 def combine_mp3_files(directory, feed_id, archive_date, *, source_files=None,
                       delete_sources=False, feed_name=""):
     files = list(source_files) if source_files is not None else list_source_mp3s(Path(directory))
@@ -433,22 +604,8 @@ def _combine_mp3_files(
         )
         return output
 
-    list_path: Path | None = None
     partial_output: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".ffconcat", delete=False, encoding="utf-8", newline="\n"
-        ) as concat_file:
-            concat_file.write("ffconcat version 1.0\n")
-            for source, expected_duration in zip(files, trim_durations):
-                normalized = str(source.resolve()).replace("\\", "/")
-                escaped = normalized.replace("'", "'\\''")
-                concat_file.write(f"file '{escaped}'\n")
-                if expected_duration is not None:
-                    concat_file.write(f"outpoint {expected_duration:.3f}\n")
-                    concat_file.write(f"duration {expected_duration:.3f}\n")
-            list_path = Path(concat_file.name)
-
         with tempfile.NamedTemporaryFile(
             # Include the worker PID so a concurrent Library refresh can
             # distinguish a slow active combine from an abandoned partial.
@@ -462,45 +619,8 @@ def _combine_mp3_files(
         ) as temporary_output:
             partial_output = Path(temporary_output.name)
 
-        process = subprocess.run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(list_path),
-                # Archive MP3s each start their own timestamp clock. A stream
-                # copy can therefore look correct to ffprobe while decoders
-                # stop at the first 30-minute boundary. Decode and re-encode
-                # once to create a genuinely continuous ASR/diarization input.
-                "-map",
-                "0:a:0",
-                "-af",
-                "asetpts=N/SR/TB",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "16k",
-                "-y",
-                str(partial_output),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if process.returncode != 0:
-            raise AudioCombineError(process.stderr.strip() or "FFmpeg failed to combine audio.")
-        if not partial_output.exists() or partial_output.stat().st_size == 0:
-            raise AudioCombineError("FFmpeg did not produce a valid combined MP3.")
+        if not _append_verified_audio(ffmpeg, files, trim_durations, output, partial_output):
+            _encode_audio(ffmpeg, files, trim_durations, partial_output)
 
         _publish_combined_audio(partial_output, output)
 
@@ -522,8 +642,6 @@ def _combine_mp3_files(
                     source.unlink()
         return output
     finally:
-        if list_path and list_path.exists():
-            list_path.unlink()
         if partial_output and partial_output.exists():
             partial_output.unlink()
 

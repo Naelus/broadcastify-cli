@@ -761,6 +761,12 @@ internal sealed record FeedSchedule
     [JsonPropertyName("due_date")]
     public string DueDate { get; init; } = "";
 
+    [JsonPropertyName("verified_recent_feeds")]
+    public List<string> VerifiedRecentFeeds { get; init; } = [];
+
+    [JsonPropertyName("verified_history")]
+    public bool VerifiedHistory { get; init; }
+
     public string ScheduleSummary => string.IsNullOrWhiteSpace(BackfillStartDate)
         ? $"Daily at {RunTimeLocal} · revisit {LookbackDays} day{(LookbackDays == 1 ? "" : "s")} · {AccountSummary}"
         : $"Daily at {RunTimeLocal} · revisit {LookbackDays} day{(LookbackDays == 1 ? "" : "s")} · "

@@ -12,6 +12,7 @@ from .pipeline_sync import PIPELINE_SYNC_DATABASE
 
 WORKFLOW_COMMANDS = {"run", "run-scheduled", "continue-local", "analyze-day"}
 ACTIVE_STATES = {"running", "canceling", "pausing"}
+WAITING_STATES = {"waiting_quota", "waiting_processing"}
 
 
 def process_alive(pid: int) -> bool:
@@ -76,6 +77,9 @@ class SharedJobs:
                 request_json TEXT NOT NULL, position INTEGER NOT NULL, state TEXT NOT NULL
             )""")
             c.execute("CREATE INDEX IF NOT EXISTS shared_jobs_state ON shared_jobs(state,position)")
+            c.execute("CREATE INDEX IF NOT EXISTS shared_jobs_position ON shared_jobs(position)")
+            c.execute("""CREATE INDEX IF NOT EXISTS shared_jobs_open ON shared_jobs(position)
+                WHERE state NOT IN ('completed','failed','canceled')""")
 
     def connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=15)
@@ -91,9 +95,14 @@ class SharedJobs:
 
     def records(self) -> list[dict[str, Any]]:
         with self.connect() as c:
-            rows = c.execute("""SELECT record_json FROM shared_jobs
-                WHERE state NOT IN ('completed','failed','canceled') OR id IN (
-                    SELECT id FROM shared_jobs WHERE state IN ('completed','failed','canceled')
+            # A single OR over live and recent jobs scanned all historical
+            # JSON rows on every heartbeat. Keep the two index walks disjoint.
+            rows = c.execute("""SELECT record_json, position FROM shared_jobs
+                WHERE state NOT IN ('completed','failed','canceled')
+                UNION ALL
+                SELECT record_json, position FROM (
+                    SELECT record_json, position FROM shared_jobs INDEXED BY shared_jobs_position
+                    WHERE state IN ('completed','failed','canceled')
                     ORDER BY position DESC LIMIT 30)
                 ORDER BY position""").fetchall()
         return [json.loads(row[0]) for row in rows]

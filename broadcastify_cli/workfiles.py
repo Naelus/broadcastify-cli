@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -60,22 +61,31 @@ def is_temporary_audio_work_file(path: str | Path) -> bool:
 def directory_storage_usage(path: str | Path) -> tuple[int, int]:
     """Return retained and temporary-working bytes below a day directory."""
 
-    root = Path(path)
-    if not root.is_dir():
-        return 0, 0
-    retained = 0
-    working = 0
-    for item in root.rglob("*"):
+    retained = working = 0
+    # Windows returns sizes with the directory listing. Don't reopen tens
+    # of thousands of retained recordings twice on every Library refresh.
+    pending = [os.fspath(path)]
+    while pending:
         try:
-            if not item.is_file():
-                continue
-            size = item.stat().st_size
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if not (os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes
+                                    & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                                pending.append(entry.path)
+                            continue
+                        if not entry.is_file():
+                            continue
+                        size = entry.stat().st_size
+                    except OSError:
+                        continue
+                    if is_temporary_audio_work_file(entry.name):
+                        working += size
+                    else:
+                        retained += size
         except OSError:
             continue
-        if is_temporary_audio_work_file(item):
-            working += size
-        else:
-            retained += size
     return retained, working
 
 
@@ -216,6 +226,8 @@ def cleanup_orphaned_audio_work_files(
     )
     removed: list[Path] = []
     for item in root.rglob("*"):
+        if not is_temporary_audio_work_file(item):
+            continue
         try:
             if not item.is_file() or item.stat().st_mtime > cutoff:
                 continue

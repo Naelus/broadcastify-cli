@@ -205,8 +205,7 @@ def test_shared_catchup_waits_for_source_proof_and_preserves_pause(tmp_path, mon
         job.phase_status = "completed"
         job.status = "running"
     monkeypatch.setattr(manager, "_execute", execute)
-    wait = manager._condition.wait
-    monkeypatch.setattr(manager._condition, "wait", lambda timeout=None: wait(min(timeout or 1, .02)))
+    monkeypatch.setattr(manager, "WAITING_RECHECK_SECONDS", .02)
     complete = manager._scope_complete
     def checked(*args):
         result = complete(*args)
@@ -830,20 +829,11 @@ def test_saved_resume_recurring_restart_and_live_session_delete(
     assert claimed["account_profile_id"] == "automatic"
     assert Path(claimed["job"]["output_dir"]) == library_root.resolve()
 
-    primary_quota = _run_worker(
-        tmp_path,
-        library_root,
-        database,
-        "quota-status",
-        account_profile_id="default",
-    )[-1]["status"]
-    secondary_quota = _run_worker(
-        tmp_path,
-        library_root,
-        database,
-        "quota-status",
-        account_profile_id="secondary",
-    )[-1]["status"]
+    pool = _run_worker(
+        tmp_path, library_root, database, "quota-status",
+        "--profile", "default", "--profile", "secondary",
+    )
+    primary_quota, secondary_quota = [event["status"] for event in pool]
     assert primary_quota["account_profile_id"] == "default"
     assert secondary_quota["account_profile_id"] == "secondary"
     assert primary_quota["instance_id"] != secondary_quota["instance_id"]

@@ -64,7 +64,7 @@ public sealed partial class MainWindow
                     : "No shared job is running. Open Jobs for queued work and completed history.";
                 JobTimingText.Text = "";
             }
-            SharedJobsButton.Content = $"Jobs ({rows.Count(r => SharedText(r, "status") is "queued" or "running" or "paused" or "waiting_quota")})";
+            SharedJobsButton.Content = $"Jobs ({rows.Count(r => SharedText(r, "status") is "queued" or "running" or "paused" or "waiting_quota" or "waiting_processing")})";
             RenderSharedJobs();
         }
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or InvalidOperationException)
@@ -83,7 +83,13 @@ public sealed partial class MainWindow
 
     private static string SharedJobDescription(JsonElement row)
     {
-        var text = $"{SharedText(row, "status")} · {SharedText(row, "mode")} · feed {SharedText(row, "feed_id")} · {SharedText(row, "id")}";
+        var status = SharedText(row, "status") switch
+        {
+            "waiting_processing" => "waiting for processing",
+            "waiting_quota" => "waiting for allowance",
+            var other => other
+        };
+        var text = $"{status} · {SharedText(row, "mode")} · feed {SharedText(row, "feed_id")} · {SharedText(row, "id")}";
         if (row.TryGetProperty("scope", out var scope))
             text += $" · {SharedText(scope, "start_date")} through {SharedText(scope, "end_date")}";
         if (row.TryGetProperty("scope_progress", out var progress)
@@ -207,7 +213,7 @@ public sealed partial class MainWindow
             group.Children.Add(new TextBlock { Text = SharedJobDescription(row), TextWrapping = TextWrapping.Wrap });
             group.Children.Add(new TextBlock { Text = $"Last report: {SharedText(row, "updated_at")}", FontSize = 12 });
             var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var actions = status is "paused" or "waiting_quota" or "failed" or "canceled"
+            var actions = status is "paused" or "waiting_quota" or "waiting_processing" or "failed" or "canceled"
                 ? new[] { "resume", "cancel" } : status == "queued" ? new[] { "next", "pause", "cancel" }
                 : status == "running" ? new[] { "pause", "cancel" } : Array.Empty<string>();
             foreach (var action in actions)

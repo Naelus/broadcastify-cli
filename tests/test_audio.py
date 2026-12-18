@@ -22,6 +22,54 @@ from broadcastify_cli.audio import (
 )
 
 
+def test_current_day_append_decodes_like_a_fresh_build_and_rejects_repairs(tmp_path: Path) -> None:
+    from broadcastify_cli.audio import _append_verified_audio
+    from broadcastify_cli.transcription import _combined_source_signature, stable_file_sha256
+
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg
+    sources = [tmp_path / f"2026071200{3 * i:02d}-{i + 1}-90001.mp3" for i in range(4)]
+    # Raw 22.05 kHz provider blocks overlap. The old last block must be
+    # shortened, and the new tail must preserve every sample across the seam.
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+        "anoisesrc=sample_rate=22050:duration=181:seed=94,"
+        "volume=0:enable='between(mod(t,45),0,25)'", "-ac", "1",
+        "-c:a", "libmp3lame", "-b:a", "16k", "-write_xing", "0",
+        "-id3v2_version", "0", str(sources[0]),
+    ], check=True, timeout=15)
+    for source in sources[1:]:
+        source.write_bytes(sources[0].read_bytes())
+    day = date(2026, 7, 12)
+    old = combine_mp3_files(tmp_path, "90001", day, source_files=sources[:3])
+    receipt = tmp_path / "transcripts" / f"{old.stem}.json"
+    receipt.parent.mkdir(exist_ok=True)
+    receipt.write_text(json.dumps({
+        "source_signature": _combined_source_signature(old),
+        "audio_sha256": stable_file_sha256(old),
+    }), encoding="utf-8")
+    joined = tmp_path / "joined.mp3"
+    trims = [180.0, 180.0, 180.0, None]
+    assert _append_verified_audio(ffmpeg, sources, trims, old, joined)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    rebuilt = combine_mp3_files(fresh, "90001", day, source_files=sources)
+
+    def pcm_hash(path: Path) -> bytes:
+        return subprocess.check_output([
+            ffmpeg, "-v", "error", "-xerror", "-i", str(path),
+            "-f", "hash", "-hash", "sha256", "-",
+        ], timeout=15)
+
+    assert pcm_hash(joined) == pcm_hash(rebuilt)
+    with sources[0].open("r+b") as raw:
+        raw.seek(600)
+        byte = raw.read(1)[0]
+        raw.seek(600)
+        raw.write(bytes([byte ^ 1]))
+    assert not _append_verified_audio(ffmpeg, sources, trims, old, joined)
+
+
 def test_combined_recording_and_evidence_clip_decode_the_right_audio(tmp_path: Path) -> None:
     ffmpeg = find_ffmpeg()
     assert ffmpeg, "The media verification gate requires FFmpeg and FFprobe."

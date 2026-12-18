@@ -136,6 +136,25 @@ Each expensive stage has an independent cache contract:
 
 A later stage cannot make an earlier stale stage look complete.
 
+The desktop checks the local completion proofs at each scheduled claim. Today
+and the two preceding days use rolling LAN receipts and 30-minute listing
+checks. Even an empty, authenticated listing counts while fresh. Missing,
+changed-size, or ambiguous blocks still require acquisition. A pending speaker
+job is a processing wait, not evidence that an account exhausted its quota.
+
+For growing recordings the combiner can reuse an already-transcribed MP3.
+It verifies the prior recording and raw hashes, re-encodes the old last block
+with the new tail, aligns the sample clocks, and joins only inside a matching
+packet run. It checks every output media packet before atomic publication.
+A repair, gap, incompatible format, or uncertain seam uses a normal rebuild.
+The original blocks remain the recovery source.
+
+Analysis promotes matching evidence windows across revisions. Only an
+interruption of the **same revision** triggers preemptive subdivision on
+resume. An overlong incident response splits the evidence rather than
+regenerating larger answers from token zero; a truncated brief falls back to
+the saved incidents. Interactive Ask limits are unchanged.
+
 Retained-job cache checks use only processing settings and file identities;
 they do not load ASR or speaker models. After acquisition and combination, the
 first genuinely stale day loads the selected models. Further stale days in

@@ -31,7 +31,7 @@ from dotenv import dotenv_values
 
 from .process_tree import WorkerProcessTree
 from .workflow_eta import remaining_work, estimate_work, decorate_queue
-from .shared_jobs import SharedJobs, WORKFLOW_COMMANDS, ACTIVE_STATES, process_alive, compact_event, workflow_result, safe_request
+from .shared_jobs import SharedJobs, WORKFLOW_COMMANDS, ACTIVE_STATES, WAITING_STATES, process_alive, compact_event, workflow_result, safe_request
 from . import __version__
 from .activity import acknowledge_activity, activity_report, activity_scope
 from .analysis import (
@@ -616,6 +616,8 @@ def _area_stories_for_web(
 class JobManager:
     """Run the existing JSON worker behind a small, bounded local job API."""
 
+    WAITING_RECHECK_SECONDS = 30.0
+
     def __init__(
         self,
         output_dir: Path,
@@ -668,7 +670,7 @@ class JobManager:
                 job.error = "Master restarted; resuming saved checkpoints."
             self._jobs[job.id] = job
             self._save(job)
-            if job.status in {"queued", "waiting_quota"}:
+            if job.status in {"queued", *WAITING_STATES}:
                 self._launch(job)
 
     def _adopt_desktop_job(self, row: dict[str, Any]) -> None:
@@ -699,15 +701,11 @@ class JobManager:
                     if row["status"] == "interrupted" or not process_alive(int(row.get("owner_pid") or 0)):
                         self._adopt_desktop_job(row)
                         row.update(self.shared.get(row["id"]) or {})
-                elif row.get("owner") == "desktop" and row["status"] == "waiting_quota":
-                    # A later acquisition or scheduled run may finish this
-                    # scope. Reconcile saved evidence without restarting it.
-                    self._refresh_observed_scope(row, self.shared.request(row["id"]), force=False)
             rows.update({j.id: j.snapshot() for j in self._jobs.values()})
             for row in rows.values():
-                if row["status"] in ACTIVE_STATES or row["status"] in {"queued", "waiting_quota"}:
+                if row["status"] in ACTIVE_STATES or row["status"] in {"queued", *WAITING_STATES}:
                     self._refresh_observed_scope(row, self.shared.request(row["id"]), force=False)
-            active = [r for r in rows.values() if r["status"] in ACTIVE_STATES or r["status"] in {"queued", "paused", "waiting_quota"}]
+            active = [r for r in rows.values() if r["status"] in ACTIVE_STATES or r["status"] in {"queued", "paused", *WAITING_STATES}]
             recent = sorted((r for r in rows.values() if r not in active), key=lambda r:r["created_at"], reverse=True)[:30]
             keys = {"type","stage","phase","current","total","message","feed_id","date","received_at","event_index","elapsed_seconds","estimated_remaining_seconds"}
             # Active owners run ahead of queued work even when a queue item was
@@ -732,7 +730,7 @@ class JobManager:
                 # Native account handoffs and recurring quota retries are
                 # attempts of the same unfinished request, not new queue work.
                 for saved in self.shared.records():
-                    if (saved.get("owner") == "desktop" and saved["status"] == "waiting_quota"
+                    if (saved.get("owner") == "desktop" and saved["status"] in WAITING_STATES
                         and not saved.get("control") and saved["command"] == command
                         and self.shared.request(saved["id"]) == safe_request(request)):
                         previous = saved
@@ -757,14 +755,22 @@ class JobManager:
             previous_event = max((e.get("event_index", -1) for e in (previous or {}).get("events", [])), default=-1)
             phase_finished = any(e.get("event_index", -1) > previous_event and e.get("type")
                 in {"complete", "scheduled_complete", "analysis_complete", "day_report"} for e in record["events"])
-            self._refresh_observed_scope(record, request, force=phase_finished or record["status"] not in ACTIVE_STATES)
+            if record["status"] in ACTIVE_STATES or record["status"] in WAITING_STATES:
+                self._refresh_observed_scope(record, request, force=phase_finished or record["status"] in WAITING_STATES)
+            else:
+                self._observed_scope_at.pop(job_id, None)
+            if previous is None and self._overview.get("state") == "complete":
+                self._overview_at = 0
             self._condition.notify_all()
             return record
 
     def overview(self) -> dict[str, Any]:
         """Include scheduled days that do not yet have a one-day native job ID."""
         with self._lock:
-            if not self._closing and not self._overview_busy and time.monotonic()-self._overview_at >= 60:
+            # Keep active estimates fresh. An idle, complete archive needs
+            # only a periodic safety check; desktop changes invalidate it.
+            interval = 300 if self._overview.get("state") == "complete" else 60
+            if not self._closing and not self._overview_busy and time.monotonic()-self._overview_at >= interval:
                 self._overview_busy = True
                 def inspect():
                     try:
@@ -839,7 +845,7 @@ class JobManager:
                     latest = self.shared.get(job_id)
                     if latest and not self._closing:
                         latest["scope_progress"] = progress
-                        if latest.get("owner") == "desktop" and latest["status"] == "waiting_quota" and not latest.get("control") and not (
+                        if latest.get("owner") == "desktop" and latest["status"] in WAITING_STATES and not latest.get("control") and not (
                             progress["source_days"] or progress["processing_days"]
                         ):
                             latest["status"] = "completed"
@@ -872,7 +878,7 @@ class JobManager:
                 job = self._jobs.get(job_id)
                 if job is not None:
                     job.control = action
-                    if job.status in {"queued", "waiting_quota", "paused"}:
+                    if job.status in {"queued", *WAITING_STATES, "paused"}:
                         job.status = "paused" if action == "pause" else "canceled"
                         job.cancel_requested = True
                         self._save(job)
@@ -886,7 +892,7 @@ class JobManager:
                         row["status"] = "paused" if action == "pause" else "canceled"
                     self.shared.save(row)
             elif action in {"resume", "retry"}:
-                if row["status"] not in {"paused", "failed", "canceled", "waiting_quota"}:
+                if row["status"] not in {"paused", "failed", "canceled", *WAITING_STATES}:
                     raise WebRequestError(409, "Wait for the job to stop before resuming.")
                 request = self.shared.request(job_id)
                 job = self._jobs.get(job_id) or JobRecord(id=job_id,command=row["command"],request=request,
@@ -932,25 +938,38 @@ class JobManager:
                     self._catch_up(job, payload)
                 else:
                     self._execute(job, arguments, payload, profile)
-                if job.status != "waiting_quota":
+                if job.status not in WAITING_STATES:
                     break
                 # Keep the saved workflow alive across browser disconnects.
                 # Other jobs and the native downloader may run during this wait.
-                while job.status == "waiting_quota" and not self._closing and not job.cancel_requested:
+                while job.status in WAITING_STATES and not self._closing and not job.cancel_requested:
                     with self._condition:
-                        self._condition.wait(timeout=30)
-                    if self._closing or job.cancel_requested or job.status != "waiting_quota":
+                        # Desktop progress heartbeats also notify this condition.
+                        # They must not restart a full waiting-job scan.
+                        self._condition.wait_for(
+                            lambda: self._closing or job.cancel_requested or job.status not in WAITING_STATES,
+                            timeout=self.WAITING_RECHECK_SECONDS,
+                        )
+                    if self._closing or job.cancel_requested or job.status not in WAITING_STATES:
                         break
                     request = dict((payload or {}).get("job") or {})
-                    if self._scope_complete(request, bool((payload or {}).get("analyze")), job.created_at):
-                        job.scope_progress = self._scope_progress(request, bool((payload or {}).get("analyze")), job.created_at)
+                    days = self._scope_days(request)
+                    analyze = bool((payload or {}).get("analyze"))
+                    if self._scope_complete(request, analyze, job.created_at, days):
+                        job.scope_progress = self._scope_progress(request, analyze, job.created_at, days)
                         job.status = "completed"
                         job.error = ""
                         job.finished_at = utc_now()
                         break
-                    days = self._scope_days(request)
-                    local_ready = any(not day.get("needs_network") and not self._processing_batched(day, request) and self._needs_processing(
-                        day, request, bool((payload or {}).get("analyze"))) for day in days)
+                    # The initial pass already attempted available local work.
+                    # Don't relaunch it against the same unverified source on
+                    # every poll while another account is supplying proof.
+                    local_ready = any(
+                        not day.get("needs_network") and not self._needs_source(day, request, job.created_at)
+                        and not self._processing_batched(day, request)
+                        and self._needs_processing(day, request, analyze)
+                        for day in days
+                    )
                     if local_ready or self._allowance_for_unfinished(job, request, days):
                         job.status = "queued"
                         self._save(job)
@@ -1036,9 +1055,13 @@ class JobManager:
             progress["estimate"] = {"unknown_stages":["Remaining work could not be measured"]}
         return progress
 
-    def _scope_complete(self, request: dict[str, Any], analyze: bool, requested_at: str) -> bool:
-        progress = self._scope_progress(request, analyze, requested_at)
-        return not (progress["source_days"] or progress["processing_days"])
+    def _scope_complete(self, request: dict[str, Any], analyze: bool, requested_at: str,
+                        days: list[dict[str, Any]]) -> bool:
+        total = (date.fromisoformat(request["end_date"]) - date.fromisoformat(request["start_date"])).days + 1
+        return len(days) == total and not any(
+            self._needs_source(day, request, requested_at) or self._needs_processing(day, request, analyze)
+            for day in days
+        )
 
     def _eligible_profiles(self, job: JobRecord, *, allow_cached: bool = False) -> list[dict[str, Any]]:
         pool = _account_pool_profiles(self.working_dir, self.credential_store)
@@ -1065,11 +1088,14 @@ class JobManager:
         analyze = bool(payload.get("analyze"))
         # Even an exhausted account can restore cached/LAN source audio. The
         # worker's persistent guard still decides whether a website turn is legal.
-        profiles = self._eligible_profiles(job, allow_cached=True)
-        job.scope_progress = self._scope_progress(request, analyze, job.created_at)
+        days = self._scope_days(request)
+        job.scope_progress = self._scope_progress(request, analyze, job.created_at, days)
         self._save(job)
-        limited = not profiles and not request.get("local_only")
-        for profile in ([] if request.get("local_only") else profiles):
+        acquire = job.scope_progress["source_days"] and not request.get("local_only")
+        profiles = self._eligible_profiles(job, allow_cached=True) if acquire else []
+        limited = bool(acquire and not profiles)
+        pending: set[str] = set()
+        for profile in profiles:
             if job.cancel_requested:
                 return
             job.status = "running"
@@ -1082,9 +1108,10 @@ class JobManager:
             if not limited:
                 break
         if any(request.get(flag) for flag in ("combine", "transcribe", "diarize")) or analyze:
-            days = self._scope_days(request)
-            job.scope_progress = self._scope_progress(request, analyze, job.created_at, days)
-            self._save(job)
+            if profiles:
+                days = self._scope_days(request)
+                job.scope_progress = self._scope_progress(request, analyze, job.created_at, days)
+                self._save(job)
             for day in sorted(days,key=lambda d:d["archive_date"]):
                 if job.cancel_requested:
                     return
@@ -1101,21 +1128,26 @@ class JobManager:
                     "start_date":day["archive_date"],"end_date":day["archive_date"],"local_only":True}},job.account_profile_id)
                 if job.phase_status != "completed":
                     return
+                result = (job.result or {}).get("result") or {}
+                if day["archive_date"] in (result.get("pending_processing_days") or []):
+                    pending.add(day["archive_date"])
                 # Refresh only the changed day between phases; rescanning a
                 # multi-month scope after every day would repeat archive I/O.
                 refreshed = self._scope_days({**request, "start_date":day["archive_date"], "end_date":day["archive_date"]})
                 days = [d for d in days if d["archive_date"] != day["archive_date"]] + refreshed
                 job.scope_progress = self._scope_progress(request, analyze, job.created_at, days)
                 self._save(job)
-        job.scope_progress = self._scope_progress(request, analyze, job.created_at)
+        final_days = self._scope_days(request)
+        job.scope_progress = self._scope_progress(request, analyze, job.created_at, final_days)
         limited = limited and bool(job.scope_progress["source_days"])
         unfinished = bool(job.scope_progress["source_days"] or job.scope_progress["processing_days"])
-        batched = any(self._processing_batched(day, request) for day in self._scope_days(request))
-        waiting = limited or (batched and unfinished)
-        job.status = "waiting_quota" if waiting else "failed" if unfinished else "completed"
+        batched = any(self._processing_batched(day, request) for day in final_days)
+        waiting = limited or (bool(batched or pending) and unfinished)
+        job.status = "waiting_quota" if limited else "waiting_processing" if waiting else "failed" if unfinished else "completed"
         job.finished_at = "" if waiting else utc_now()
-        job.error = ("New current-day audio is retained for the next automatic speaker/transcript update; downloads continue independently." if batched and unfinished else
-                     "Waiting for eligible archive allowance. Saved local work is retained." if limited else
+        job.error = ("Waiting for eligible archive allowance. Saved local work is retained." if limited else
+                     "Waiting for queued speaker or transcript work. Downloads continue independently." if pending and unfinished else
+                     "New current-day audio is retained for the next automatic speaker/transcript update; downloads continue independently." if batched and unfinished else
                      "The worker stopped with unfinished source or processing stages. Resume to retry saved work." if unfinished else "")
         job.result = {"type":"scheduled_complete","result":{"feed_id":request["feed_id"],
             "requested_days":job.scope_progress["total_days"],"completed_days":job.scope_progress["ready_days"],"download_limited":limited}}
@@ -1231,7 +1263,7 @@ class JobManager:
             job = self._jobs.get(job_id)
             if job is None:
                 return self.action(job_id, "cancel")
-            if job.status in {"waiting_quota", "paused"}:
+            if job.status in {*WAITING_STATES, "paused"}:
                 job.control = "cancel"
                 job.cancel_requested = True
                 job.status = "canceled"
@@ -1749,7 +1781,7 @@ class FeedScheduleCoordinator:
         if self._active is not None:
             job_id, schedule, attempted_profile_ids, phase = self._active
             snapshot = self.jobs.get(job_id)
-            if snapshot["status"] in {"queued", "running", "canceling", "pausing", "paused", "waiting_quota"}:
+            if snapshot["status"] in {"queued", "running", "canceling", "pausing", "paused", *WAITING_STATES}:
                 return
             selected_profile_id = normalize_account_profile_id(
                 str(snapshot.get("account_profile_id") or "default")

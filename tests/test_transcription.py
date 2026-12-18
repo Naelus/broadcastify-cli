@@ -18,10 +18,10 @@ from broadcastify_cli.transcription import (
     SpeakerTurn,
     TranscriptionQualityError,
     TranscriptWord,
+    _SpeakerIndex,
     _combined_source_signature,
     _unchanged_source_prefix_seconds,
     group_words,
-    speaker_for_interval,
     stable_file_sha256,
     transcription_processing_fingerprint,
 )
@@ -109,7 +109,14 @@ def test_speaker_uses_largest_overlap_not_first_overlap() -> None:
         SpeakerTurn(0.0, 1.1, "SPEAKER_00"),
         SpeakerTurn(1.1, 5.0, "SPEAKER_01"),
     ]
-    assert speaker_for_interval(0.9, 2.5, turns) == "SPEAKER_01"
+    # A cached interjection can be out of order and nested in a longer turn.
+    # Keep the earlier speaker when both cover the whole word.
+    turns.extend([SpeakerTurn(4.1, 4.5, "SPEAKER_02"), SpeakerTurn(1.2, 1.6, "SPEAKER_03")])
+    index = _SpeakerIndex(turns)
+    assert index.lookup(0.9, 2.5) == "SPEAKER_01"
+    assert index.lookup(1.3, 1.4) == "SPEAKER_01"
+    assert index.lookup(5.4, 5.6) == "SPEAKER_01"
+    assert index.lookup(5.6, 5.7) is None
 
 
 def test_words_group_only_while_speaker_is_unchanged() -> None:

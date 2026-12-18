@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
@@ -1035,7 +1036,10 @@ def _transcript_tail(path: str | Path) -> str:
 def transcript_has_diarization(path: str | Path) -> bool:
     """Confirm that diarization finished, rather than merely being requested."""
 
-    tail = _transcript_tail(path)
+    return _tail_has_diarization(_transcript_tail(path))
+
+
+def _tail_has_diarization(tail: str) -> bool:
     if not tail:
         return False
     if '"diarization_completed": true' in tail:
@@ -1051,9 +1055,9 @@ def transcript_has_diarization(path: str | Path) -> bool:
 
 
 def transcript_diarization_engine(path: str | Path) -> str:
-    if not transcript_has_diarization(path):
-        return ""
     tail = _transcript_tail(path)
+    if not _tail_has_diarization(tail):
+        return ""
     match = re.search(r'"diarization_engine"\s*:\s*"([^"]+)"', tail)
     if match:
         try:
@@ -1111,6 +1115,7 @@ def _archive_source_snapshot(
     archive_date: date,
     *,
     now: datetime | None = None,
+    entries: dict[str, os.DirEntry[str]] | None = None,
 ) -> dict[str, Any]:
     """Describe the last authenticated listing snapshot using local files only."""
 
@@ -1155,7 +1160,7 @@ def _archive_source_snapshot(
     if valid:
         retained = sum(
             path is not None
-            for path in cached_archives_for_ids(day_directory, feed_id, archive_ids)
+            for path in cached_archives_for_ids(day_directory, feed_id, archive_ids, entries=entries)
         )
     current_local = now or datetime.now().astimezone()
     if current_local.tzinfo is None:
@@ -1256,17 +1261,18 @@ def _state_for_day(
             external_layout = True
             break
 
-    raw_files = []
+    # Reuse the directory's size and write-time metadata for the source
+    # index and manifest checks. Never retain DirEntry across scans.
+    entries: dict[str, os.DirEntry[str]] = {}
     if day_directory.is_dir():
-        for path in day_directory.glob("*.mp3"):
-            match = RAW_ARCHIVE_PATTERN.match(path.name)
-            if match and match.group(1) == feed_id:
-                raw_files.append(path)
-        raw_files.sort()
+        with os.scandir(day_directory) as listing:
+            for entry in listing:
+                match = RAW_ARCHIVE_PATTERN.match(entry.name)
+                if match and match.group(1) == feed_id:
+                    entries[entry.name] = entry
+    raw_files = sorted(entries.values(), key=lambda entry: entry.name)
     source_snapshot = _archive_source_snapshot(
-        day_directory,
-        feed_id,
-        archive_date,
+        day_directory, feed_id, archive_date, entries=entries,
     )
     has_combined_file = combined.is_file() and combined.stat().st_size > 0
     collapsed_identity_count = collapsed_archive_identity_count(
@@ -1310,12 +1316,9 @@ def _state_for_day(
             )
         except OSError:
             stored_matches_transcript = False
-    has_diarization = has_transcript and (
-        transcript_has_diarization(transcript)
-        or bool(stored_matches_transcript and stored.get("has_diarization"))
-    )
-    diarization_engine = (
-        transcript_diarization_engine(transcript) if has_diarization else ""
+    diarization_engine = transcript_diarization_engine(transcript) if has_transcript else ""
+    has_diarization = bool(
+        diarization_engine or (stored_matches_transcript and stored and stored.get("has_diarization"))
     )
     speaker_upgrade_available = (
         diarization_engine == PORTABLE_DIARIZATION_ENGINE
@@ -1499,7 +1502,7 @@ def _state_for_day(
     resolved_feed_name = feed_name or _manifest_feed_name(manifest)
     if external_layout:
         storage_bytes, working_storage_bytes = files_storage_usage(
-            _external_artifacts(combined, manifest, transcript, raw_files)
+            _external_artifacts(combined, manifest, transcript, [Path(entry) for entry in raw_files])
         )
     else:
         storage_bytes, working_storage_bytes = directory_storage_usage(

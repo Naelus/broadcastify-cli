@@ -1874,6 +1874,7 @@ def test_shared_quota_result_prevents_follower_retry_until_it_expires() -> None:
 def test_recent_completed_day_is_a_short_lived_rolling_snapshot() -> None:
     now = [300.0]
     today = date(2026, 7, 20)
+    boundary = today - timedelta(days=2)
     queue = LanAcquisitionQueue(
         lease_seconds=15.0,
         result_seconds=3600.0,
@@ -1885,7 +1886,7 @@ def test_recent_completed_day_is_a_short_lived_rolling_snapshot() -> None:
     current_claim = queue.claim(
         "premium-account",
         "90001",
-        today,
+        boundary,
         owner_node_id="producer_one",
         producer_url="http://10.20.30.40:8766",
         requester_address="10.20.30.40",
@@ -1893,7 +1894,7 @@ def test_recent_completed_day_is_a_short_lived_rolling_snapshot() -> None:
     current = queue.finish(
         "premium-account",
         "90001",
-        today,
+        boundary,
         lease_token=str(current_claim["lease_token"]),
         outcome="complete",
     )
@@ -1903,9 +1904,9 @@ def test_recent_completed_day_is_a_short_lived_rolling_snapshot() -> None:
     assert current["lease_seconds"] == 300.0
 
     now[0] += 301.0
-    assert queue.status("premium-account", "90001", today)["state"] == "available"
+    assert queue.status("premium-account", "90001", boundary)["state"] == "available"
 
-    old_date = date(2026, 7, 18)
+    old_date = today - timedelta(days=3)
     old_claim = queue.claim(
         "premium-account",
         "90001",

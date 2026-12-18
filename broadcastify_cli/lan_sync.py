@@ -891,7 +891,10 @@ class LanAcquisitionQueue:
             current_date = self._today()
             entry.rolling = bool(
                 outcome == "complete"
-                and current_date - timedelta(days=1)
+                # Match the scheduler and source-list freshness window. A
+                # day-two receipt cached for 24 hours used to be replayed
+                # on every pass after its local 30-minute check fell due.
+                and current_date - timedelta(days=2)
                 <= archive_date
                 <= current_date
             )

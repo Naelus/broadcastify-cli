@@ -1155,6 +1155,9 @@ class LlamaServerProcess:
             "--reasoning-budget",
             "0",
             "--no-webui",
+            # These servers normally live for just one day or Ask request.
+            # The first real prompt can initialize the inference graph.
+            "--no-warmup",
         ]
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self.process = subprocess.Popen(
@@ -1166,7 +1169,8 @@ class LlamaServerProcess:
             creationflags=creationflags,
         )
         self._owns_process = True
-        deadline = time.monotonic() + self.startup_timeout
+        launched = time.monotonic()
+        deadline = launched + self.startup_timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 self._close_log()
@@ -1180,7 +1184,7 @@ class LlamaServerProcess:
                 )
             if self._healthy():
                 return
-            time.sleep(1.0)
+            time.sleep(0.25 if time.monotonic() - launched < 10 else 1.0)
         self.stop()
         raise LlamaServerError(
             f"llama-server did not become healthy within {self.startup_timeout:.0f} seconds."
@@ -1188,7 +1192,9 @@ class LlamaServerProcess:
 
     def _healthy(self) -> bool:
         try:
-            response = requests.get(self.health_url, timeout=1.0)
+            # Fail fast on an unbound loopback port, but allow a running
+            # server its usual response time.
+            response = requests.get(self.health_url, timeout=(0.25, 1.0))
             return response.status_code == 200
         except requests.RequestException:
             return False
@@ -1272,8 +1278,16 @@ class LlamaCppClient:
         user: str,
         schema_name: str,
         schema: dict[str, Any],
-        max_tokens: int = 2_048,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
+        # Retrying a deterministic completion from token zero for every
+        # larger limit used to cost up to 30,720 tokens on a single window.
+        # The analyzer can split the evidence or build a brief from saved
+        # incidents. Other consumers (e.g. Ask) lack those recovery paths.
+        incidents = schema_name == "police_radio_incidents"
+        recoverable = incidents or schema_name == "daily_activity_summary"
+        if max_tokens is None:
+            max_tokens = 4_096 if incidents else 2_048
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -1293,10 +1307,6 @@ class LlamaCppClient:
                 },
             },
         }
-        # The default 2,048-token response cap may be too small for an active
-        # two-hour incident window.  Allow three bounded doublings so the
-        # retry sequence can reach the bounded 16,384-token ceiling while the
-        # managed local server still retains a 32K context for prompt + answer.
         for attempt in range(4):
             response = requests.post(
                 f"{self.base_url}/chat/completions", json=payload, timeout=self.timeout
@@ -1316,6 +1326,8 @@ class LlamaCppClient:
             self._raise_for_status(response)
             value = response.json()
             choice = value["choices"][0]
+            if recoverable and choice.get("finish_reason") == "length":
+                raise LlamaServerError("Local model returned invalid JSON (finish_reason=length)")
             content = choice["message"]["content"]
             if isinstance(content, list):
                 content = "".join(str(item.get("text", "")) for item in content)
@@ -1752,10 +1764,10 @@ class IncidentAnalyzer:
                             f"{prompt_text}"
                         ).encode("utf-8")
                     ).hexdigest()
-                    checkpoint = (
+                    match = (
                         None
                         if force
-                        else self.store.get_analysis_window_checkpoint(
+                        else self.store.find_analysis_window_checkpoint(
                             day_id,
                             self.client.model,
                             checkpoint_prompt_version,
@@ -1764,8 +1776,11 @@ class IncidentAnalyzer:
                             window_fingerprint,
                         )
                     )
-                    if checkpoint is not None:
-                        reused_checkpoint_prefix = True
+                    if match is not None:
+                        revision, checkpoint = match
+                        # A new tail on a growing day is not a failed model
+                        # attempt. Only subdivide on same-revision recovery.
+                        reused_checkpoint_prefix = revision == transcript_sha256
                         self.progress(
                             f"Reusing saved analysis window {index}/{len(windows)} "
                             f"for {archive_date}."
@@ -1773,15 +1788,16 @@ class IncidentAnalyzer:
                         # Promote an exact-fingerprint checkpoint from an earlier
                         # transcript revision so the successful current run can
                         # prune older revisions without losing reusable windows.
-                        self.store.save_analysis_window_checkpoint(
-                            day_id,
-                            self.client.model,
-                            checkpoint_prompt_version,
-                            transcript_sha256,
-                            index - 1,
-                            window_fingerprint,
-                            checkpoint,
-                        )
+                        if revision != transcript_sha256:
+                            self.store.save_analysis_window_checkpoint(
+                                day_id,
+                                self.client.model,
+                                checkpoint_prompt_version,
+                                transcript_sha256,
+                                index - 1,
+                                window_fingerprint,
+                                checkpoint,
+                            )
                         extracted.extend(checkpoint)
                         reused_windows += 1
                         report_windows(index)

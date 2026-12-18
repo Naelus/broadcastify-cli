@@ -357,8 +357,9 @@ def run_scheduled_job() -> int:
                     result_days,
                     scan_local_library(
                         request.output_dir, DEFAULT_DATABASE, feed_id=request.feed_id,
-                        start_date=request.start_date, end_date=request.end_date,
-                    ),
+                        start_date=date.fromisoformat(min(transcript_dates)),
+                        end_date=date.fromisoformat(max(transcript_dates)),
+                    ) if transcript_dates else [],
                     request.feed_id,
                 )
             )
@@ -458,8 +459,12 @@ def authenticate() -> int:
     return 0
 
 
-def archive_quota_status() -> int:
-    emit({"type": "archive_quota_status", "status": archive_request_ledger().status()})
+def archive_quota_status(profiles: list[str] | None = None) -> int:
+    # A single read-only worker can report the pool. Each profile still
+    # resolves its own persistent ledger and current-coverage reserve.
+    for profile in dict.fromkeys(profiles or [None]):
+        ledger = archive_request_ledger(account_profile_id=profile) if profile else archive_request_ledger()
+        emit({"type": "archive_quota_status", "status": ledger.status()})
     return 0
 
 
@@ -559,6 +564,30 @@ def save_feed_schedule() -> int:
     return 0
 
 
+def _check_schedule_sources(schedule: dict[str, Any], followed: list[dict[str, Any]]) -> None:
+    """Prove download coverage locally for this claim only, never across runs."""
+    from .archive_cache import complete_cached_archive_day
+
+    job = schedule["job"]
+    root = Path(job["output_dir"])
+    today = date.fromisoformat(schedule["due_date"])
+    start = date.fromisoformat(job["start_date"])
+
+    def fresh(feed_id: str, first: date, last: date) -> bool:
+        for offset in range((last - first).days + 1):
+            day = last - timedelta(days=offset)
+            directory = root / feed_id / day.strftime("%Y%m%d")
+            if complete_cached_archive_day(directory, feed_id, day, require_fresh=True) is None:
+                return False
+        return True
+
+    schedule["verified_recent_feeds"] = [
+        item["feed_id"] for item in followed
+        if item["enabled"] and fresh(item["feed_id"], today - timedelta(days=2), today)
+    ]
+    schedule["verified_history"] = fresh(schedule["feed_id"], start, today - timedelta(days=3))
+
+
 def claim_due_feed_schedule() -> int:
     library_root = str(os.getenv("BROADCASTIFY_LIBRARY_ROOT") or "").strip()
     with AnalysisStore(DEFAULT_DATABASE) as store:
@@ -578,6 +607,8 @@ def claim_due_feed_schedule() -> int:
         schedule = store.claim_due_feed_schedule(
             output_dir=library_root or None,
         )
+        if schedule:
+            _check_schedule_sources(schedule, store.list_feed_schedules())
     emit(
         {
             "type": "feed_schedule_claim",
@@ -1517,12 +1548,17 @@ def library_resume_plan(
     end_date: str = "",
     through_current: bool = False,
 ) -> int:
-    days = scan_local_library(Path(output_dir), DEFAULT_DATABASE)
+    requested_start = date.fromisoformat(start_date) if start_date else None
+    requested_end = date.fromisoformat(end_date) if end_date else None
+    # Apply the caller's scope before hashing transcripts, not just when
+    # filtering the final plan. Global catch-up still covers every feed.
+    days = scan_local_library(
+        Path(output_dir), DEFAULT_DATABASE, feed_id=feed_id.strip() or None,
+        start_date=requested_start, end_date=date.today() if through_current else requested_end,
+    )
     with AnalysisStore(DEFAULT_DATABASE) as store:
         schedules = store.list_feed_schedules()
         catchups = store.list_library_catchups()
-    requested_start = date.fromisoformat(start_date) if start_date else None
-    requested_end = date.fromisoformat(end_date) if end_date else None
     result = build_library_resume_plan(
         days,
         archive_request_ledger().status(),
@@ -2211,7 +2247,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("run")
     subparsers.add_parser("run-scheduled")
     subparsers.add_parser("authenticate")
-    subparsers.add_parser("quota-status")
+    subparsers.add_parser("quota-status").add_argument("--profile", action="append")
     subparsers.add_parser("coordinated-status")
     managed_status = subparsers.add_parser("managed-runtime-status")
     managed_status.add_argument("--profile", required=True)
@@ -2373,7 +2409,7 @@ def main() -> int:
         if arguments.command == "authenticate":
             return authenticate()
         if arguments.command == "quota-status":
-            return archive_quota_status()
+            return archive_quota_status(arguments.profile)
         if arguments.command == "coordinated-status":
             return coordinated_activity_status(json.load(sys.stdin))
         if arguments.command == "managed-runtime-status":

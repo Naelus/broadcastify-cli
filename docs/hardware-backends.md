@@ -10,6 +10,26 @@ Readiness uses three deliberately different terms:
 
 Refreshing hardware does not download a model or execution provider and never promotes detection to verification. Diagnostics expose the first concrete recovery action rather than one generic setup sentence: configure a runtime/helper/dependency, prepare a managed model, configure speaker labels or analysis, or run a focused execution diagnostic. Model preparation is not offered while its selected runtime is absent. **Verify profile** may download a missing managed model after the user starts it, releases each model before loading the next stage, stops at the first actionable failure with the same structured recovery action, and never consumes Broadcastify archive quota.
 
+## Incremental processing checks (0.4.107)
+
+- Two retained 30-minute recordings, one quiet and one busy, were replayed
+  on the same four-thread CPU worker. Community-1 completed in 70 and 226
+  seconds versus 155 and 277 seconds. All 417 turn boundaries and labels
+  matched. The optimization shares frame computation only for identical
+  waveform crops, preserving separate speaker masks, FP32 and the existing
+  Windows overflow path. Other models and devices do not use that shortcut.
+- On Windows, a sorted interval index replaced the full speaker scan per
+  word. It preserved all 29,123 assignments in a busy-day replay. The direct
+  Whisper tail decode matched the previous FLAC path sample for sample.
+  Larger batches and quantized alternatives changed recognized numbers,
+  so the production recognition profile is unchanged.
+- On a 24 GB GPU, seven identical incident windows took 92 seconds with
+  Gemma 4 12B and 123 seconds with Qwen4-35B-A3B Q4_K_M, excluding cold
+  starts and recovery. Qwen reported additional candidates but exhausted
+  the 4,096-token budget on the densest sample. These are end-to-end
+  extraction comparisons of the tested runtimes, not ground-truth accuracy
+  scores or a general model ranking. The alternative is not a dependency.
+
 ## Current validation boundary
 
 | Profile | Transcription | Diarization | Analysis | Evidence |

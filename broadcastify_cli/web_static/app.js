@@ -1480,7 +1480,7 @@ async function pollJob() {
     state.activeJob = job;
     state.jobConnectionError = false;
     renderJob(job);
-    if (["completed", "failed", "canceled", "paused", "waiting_quota"].includes(job.status)) {
+    if (["completed", "failed", "canceled", "paused", "waiting_quota", "waiting_processing"].includes(job.status)) {
       clearTimeout(state.jobTimer);
       const callback = state.jobCallback;
       const failureCallback = state.jobFailureCallback;
@@ -1493,6 +1493,8 @@ async function pollJob() {
       if (job.status === "completed") {
         const handled = callback ? await callback(job) : undefined;
         if (handled !== false) toast(`${job.command.replaceAll("-", " ")} completed.`);
+      } else if (job.status === "waiting_processing" || job.status === "waiting_quota") {
+        toast(job.error || "Waiting to resume. See Jobs for progress.");
       } else {
         const handled = failureCallback ? await failureCallback(job) : undefined;
         if (handled !== false) toast(job.error || `${job.command} ${job.status}.`, true);
@@ -2937,8 +2939,8 @@ async function refreshMasterJobs() {
     byId("sharedJobsList").innerHTML = value.jobs.length ? value.jobs.map(job => {
       const scope = job.scope || {};
       const progress = [...(job.events || [])].reverse().find(e => ["stage","progress"].includes(e.type));
-      const canResume = ["paused","failed","canceled","waiting_quota"].includes(job.status);
-      const canStop = ["queued","running","paused","waiting_quota"].includes(job.status);
+      const canResume = ["paused","failed","canceled","waiting_quota","waiting_processing"].includes(job.status);
+      const canStop = ["queued","running","paused","waiting_quota","waiting_processing"].includes(job.status);
       const controls = `${canResume ? `<button class="button secondary small" data-shared-job="${html(job.id)}" data-job-action="resume">Resume unfinished work</button>` : ""}${job.status === "queued" ? `<button class="button secondary small" data-shared-job="${html(job.id)}" data-job-action="next">Run next</button>` : ""}${["queued","running"].includes(job.status) ? `<button class="button secondary small" data-shared-job="${html(job.id)}" data-job-action="pause">Pause job</button>` : ""}${canStop ? `<button class="button subtle small" data-shared-job="${html(job.id)}" data-job-action="cancel">Cancel</button>` : ""}`;
       const counts = job.scope_progress || {};
       return `<article class="card padded"><div class="section-heading"><div><h2>${html(scope.feed_name || `Feed ${job.feed_id || "—"}`)}</h2><p>${html(scope.start_date || "")} through ${html(scope.end_date || "")} · ${job.mode === "downloads" ? "Downloads only" : "Full workflow"} · ${html(job.id)}</p></div><strong class="status-chip">${html(words(job.status))}</strong></div>

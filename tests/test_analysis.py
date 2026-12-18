@@ -544,7 +544,7 @@ def test_daily_summary_uses_deterministic_fallback_after_two_ungrounded_briefs()
 
 
 def test_truncated_daily_brief_finishes_days_and_reuses_saved_evidence(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     transcript = tmp_path / "transcript.json"
     transcript.write_text(json.dumps({
@@ -553,21 +553,18 @@ def test_truncated_daily_brief_finishes_days_and_reuses_saved_evidence(
                       "text": "Police just had a squad car stolen."}],
     }), encoding="utf-8")
 
-    class TruncatedBriefClient:
-        model = "test"
-        extraction_calls = 0
-        summary_calls = 0
+    calls = []
+    def post(_url, *, json, timeout):
+        name = json["response_format"]["json_schema"]["name"]
+        calls.append(name)
+        brief = name == "daily_activity_summary"
+        return FakeResponse(200, {"choices": [{
+            "finish_reason": "length" if brief else "stop",
+            "message": {"content": '{"summary": "' if brief else '{"incidents": []}'},
+        }]})
 
-        def chat_json(self, **kwargs: object) -> dict[str, object]:
-            if kwargs["schema_name"] == "police_radio_incidents":
-                self.extraction_calls += 1
-                return {"incidents": []}
-            self.summary_calls += 1
-            raise LlamaServerError(
-                "Local model returned invalid JSON (finish_reason=length): {"
-            )
-
-    client = TruncatedBriefClient()
+    monkeypatch.setattr("broadcastify_cli.analysis.requests.post", post)
+    client = LlamaCppClient(model="test")
     with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
         analyzer = IncidentAnalyzer(store, client)
         for archive_date in (date(2026, 7, 16), date(2026, 7, 17)):
@@ -582,8 +579,8 @@ def test_truncated_daily_brief_finishes_days_and_reuses_saved_evidence(
             )
             assert saved["summary"] == result["summary"]
             assert analyzer.analyze_day("90001", archive_date)["summary"] == result["summary"]
-    assert client.extraction_calls == 2
-    assert client.summary_calls == 2
+    assert calls.count("police_radio_incidents") == 2
+    assert calls.count("daily_activity_summary") == 2
 
 
 def test_llama_loader_path_is_scoped_and_prefers_executable_siblings(
@@ -1326,7 +1323,7 @@ def test_incident_analysis_resumes_after_the_last_completed_model_window(
 
 
 def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_parent(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     archive_date = date(2026, 7, 12)
     transcript = tmp_path / "transcript.json"
@@ -1348,38 +1345,32 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
         encoding="utf-8",
     )
 
-    class LengthLimitedClient:
-        model = "length-limited-test-model"
+    prompts = []
+    def post(_url, *, json, timeout):
+        prompt = json["messages"][1]["content"]
+        prompts.append(prompt)
+        # A truncated answer must not be saved, even if it parses as JSON.
+        truncated = prompt.count("Routine retained radio segment") > 2
+        return FakeResponse(200, {"choices": [{
+            "finish_reason": "length" if truncated else "stop",
+            "message": {"content": '{"incidents": []}'},
+        }]})
 
-        def __init__(self) -> None:
-            self.incident_calls = 0
-
-        def chat_json(
-            self, *_args: object, **kwargs: object
-        ) -> dict[str, object]:
-            if kwargs["schema_name"] == "police_radio_incidents":
-                self.incident_calls += 1
-                if self.incident_calls == 1:
-                    raise LlamaServerError(
-                        "Local model returned invalid JSON (finish_reason=length)"
-                    )
-                return {"incidents": []}
-            return {"summary": "No clearly supported eventful incidents."}
-
+    monkeypatch.setattr("broadcastify_cli.analysis.requests.post", post)
     messages: list[str] = []
-    client = LengthLimitedClient()
+    client = LlamaCppClient(model="length-limited-test-model")
     with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
         store.import_transcript("90001", archive_date, transcript)
         analyzer = IncidentAnalyzer(store, client, progress=messages.append)
         result = analyzer.analyze_day("90001", archive_date)
-        first_call_count = client.incident_calls
         resumed = analyzer.analyze_day("90001", archive_date)
         checkpoint_count = store.stats()["analysis_window_checkpoints"]
 
     assert result["windows"] == 1
     assert resumed["windows"] == 1
-    assert first_call_count == 3
-    assert client.incident_calls == first_call_count
+    assert len(prompts) == 3  # one parent, two children and no replay
+    for index in range(4):
+        assert sum(f"Routine retained radio segment {index}." in p for p in prompts[1:]) == 1
     assert checkpoint_count == 1
     assert any("subdividing" in message for message in messages)
 
@@ -1472,6 +1463,9 @@ def test_incident_analysis_reuses_unchanged_windows_after_append(
             {"start": 10.0, "end": 15.0, "text": "Routine radio check."},
             {"start": 8_000.0, "end": 8_005.0, "text": "Routine radio check."},
             {"start": 14_500.0, "end": 14_505.0, "text": "Routine radio check."},
+            # More than one segment exposes accidental interruption recovery:
+            # an ordinary append should analyze this changed window together.
+            {"start": 15_000.0, "end": 15_005.0, "text": "Radio check complete."},
         ]
         if include_append:
             segments.append(

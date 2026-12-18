@@ -750,17 +750,7 @@ public sealed partial class MainWindow : Window
             IReadOnlyList<string> profileIds = _worker.AuthorizedAccountPoolEnabled
                 ? _worker.AvailableAccountProfileIds()
                 : new[] { "default" };
-            var statuses = new List<ArchiveQuotaStatus>();
-            foreach (var profileId in profileIds)
-            {
-                var profileStatus = await _worker.GetArchiveQuotaStatusAsync(
-                    CancellationToken.None,
-                    profileId);
-                if (profileStatus is not null)
-                {
-                    statuses.Add(profileStatus);
-                }
-            }
+            var statuses = await _worker.GetArchiveQuotaStatusesAsync(CancellationToken.None, profileIds);
             if (statuses.Count == 0)
             {
                 throw new InvalidOperationException("The quota ledger returned no status.");
@@ -845,21 +835,23 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
+        var sharedWasRunning = _showingSharedJob;
         await RefreshSharedJobsAsync();
         if (SystemPage.Visibility == Visibility.Visible)
         {
             await RefreshSystemActivityAsync();
         }
-        if (LibraryPage.Visibility == Visibility.Visible)
+        // Lightweight live job/ETA updates above don't need a full archive
+        // audit. Refresh on navigation and completion, and back off when idle.
+        var visible = LibraryPage.Visibility == Visibility.Visible;
+        var busy = _pipelineCancellation is not null || _exclusiveJobRunning
+            || _queuedAcquisitionRunning || _showingSharedJob;
+        var interval = busy
+            ? TimeSpan.FromSeconds(visible ? 10 : 30)
+            : TimeSpan.FromMinutes(visible ? 2 : 5);
+        if ((sharedWasRunning && !_showingSharedJob) || DateTime.UtcNow - _lastWorkflowRefreshUtc >= interval)
         {
-            // Read retained progress during long jobs, not just at job completion.
-            await RefreshLibraryAsync(background: true);
-        }
-        else if (DateTime.UtcNow - _lastWorkflowRefreshUtc >= TimeSpan.FromSeconds(30))
-        {
-            // Reuse the library snapshot, without rebuilding hidden lists or
-            // interrupting playback. Catch-up status matters on Review too.
-            await RefreshLibraryAsync(background: true, workflowOnly: true);
+            await RefreshLibraryAsync(background: true, workflowOnly: !visible);
         }
     }
 
@@ -4456,7 +4448,7 @@ public sealed partial class MainWindow : Window
                 + $"{result.Summary.SourceUnavailableCount:N0} day(s) have no archive available; "
                 + $"{result.Summary.AwaitingSourceCount:N0} are waiting for published audio. "
                 + "Empty source listings are not unfinished processing; today's listings are checked every 30 minutes by active schedules.";
-            LibraryBacklogSummaryText.Text += $" Updated {DateTime.Now:T}; refreshes every 10 seconds while Library is open.";
+            LibraryBacklogSummaryText.Text += $" Updated {DateTime.Now:T}; refreshes during jobs and every two minutes when idle.";
             SyncAnalysisFeedSelection();
             // Refreshing counts must not reload a recording the user is listening to.
             if (!background || _libraryMediaPlayer.Source is null)
@@ -5766,17 +5758,7 @@ public sealed partial class MainWindow : Window
         IReadOnlyList<string> profileIds = _worker.AuthorizedAccountPoolEnabled
             ? _worker.AvailableAccountProfileIds()
             : new[] { "default" };
-        var statuses = new List<ArchiveQuotaStatus>();
-        foreach (var profileId in profileIds)
-        {
-            var status = await _worker.GetArchiveQuotaStatusAsync(
-                cancellationToken,
-                profileId);
-            if (status is not null)
-            {
-                statuses.Add(status);
-            }
-        }
+        var statuses = await _worker.GetArchiveQuotaStatusesAsync(cancellationToken, profileIds);
         var eligible = statuses
             .Where(value => value.Available
                 && (!value.CurrentOnly || archiveDate.Date >= DateTime.Today.AddDays(-2)))
@@ -6697,14 +6679,12 @@ public sealed partial class MainWindow : Window
                         : incomplete
                             ? "deferred"
                             : "complete",
-                    Message = waitingForQuota
+                    Message = waitingForQuota || (incomplete && accountRun.NextRequestAt.Length > 0)
                         ? accountRun.Message
                         : incomplete
                             ? "Some archive days were deferred; retrying retained work shortly."
                             : "Scheduled feed run completed.",
-                    NextRequestAt = waitingForQuota
-                        ? accountRun.NextRequestAt
-                        : "",
+                    NextRequestAt = accountRun.NextRequestAt,
                 },
                 CancellationToken.None);
         }
@@ -6784,6 +6764,7 @@ public sealed partial class MainWindow : Window
         {
             return (null, false, "", "The worker is unavailable.");
         }
+        var currentVerified = false;
         if (!currentCoverageOnly)
         {
             var today = DateTime.Today;
@@ -6792,6 +6773,11 @@ public sealed partial class MainWindow : Window
             foreach (var recent in followed.Where(value => value.Enabled))
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (schedule.VerifiedRecentFeeds.Contains(recent.FeedId))
+                {
+                    if (recent.FeedId == schedule.FeedId) currentVerified = true;
+                    continue;
+                }
                 var current = recent with
                 {
                     AccountProfileId = "automatic",
@@ -6809,8 +6795,10 @@ public sealed partial class MainWindow : Window
                     },
                 };
                 AppendLog($"Current coverage: {recent.FeedName} — today and the previous two days.");
-                await RunScheduledJobAcrossAccountsAsync(
+                var coverage = await RunScheduledJobAcrossAccountsAsync(
                     current, cancellationToken, currentCoverageOnly: true);
+                if (recent.FeedId == schedule.FeedId)
+                    currentVerified = !coverage.WaitingForQuota && coverage.Result?.MissingDays.Count == 0;
             }
         }
         var automatic = string.Equals(
@@ -6839,23 +6827,17 @@ public sealed partial class MainWindow : Window
             LocalOnly = false,
             ReuseCompletedSources = true,
         };
-        var statuses = new List<ArchiveQuotaStatus>();
-        foreach (var profileId in profileIds)
-        {
-            var status = await _worker.GetArchiveQuotaStatusAsync(
-                cancellationToken,
-                profileId);
-            if (status is not null)
-            {
-                statuses.Add(status);
-            }
-        }
+        // A fresh recent snapshot plus verified historical files fully cover
+        // this claim. Don't launch a second, multi-month acquisition worker.
+        var covered = currentVerified && schedule.VerifiedHistory;
+        var statuses = covered ? new List<ArchiveQuotaStatus>()
+            : await _worker.GetArchiveQuotaStatusesAsync(cancellationToken, profileIds);
         var eligible = statuses
             .Where(value => value.Available && (currentCoverageOnly || !value.CurrentOnly))
             .OrderByDescending(value => value.Remaining)
             .ThenBy(value => value.AccountProfileId, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        JobRunResult? lastResult = null;
+        JobRunResult? lastResult = covered ? new JobRunResult() : null;
         Exception? lastFailure = null;
         string? processingProfileId = null;
         foreach (var status in eligible)
@@ -6916,17 +6898,24 @@ public sealed partial class MainWindow : Window
         {
             // A local-only result cannot clear an unfinished acquisition pass.
             var acquisitionLimited = lastResult?.DownloadLimited == true;
-            processingProfileId ??= profileIds[0];
-            // Give all saved queues an acquisition turn before model work.
-            acquisitionLimited |= await AcquireQueuedLibraryAsync(cancellationToken);
+            processingProfileId ??= profileIds.FirstOrDefault() ?? "default";
+            // Reuse the same verified plan when this feed had no missing
+            // downloads. A full Library audit is expensive on long schedules.
+            var retainedPlan = await _worker.GetLibraryResumePlanAsync(
+                PersistedOutputDirectory(), cancellationToken);
+            acquisitionLimited |= await AcquireQueuedLibraryAsync(cancellationToken, plan: retainedPlan);
             if (!processingJob.Transcribe && !schedule.Analyze)
             {
                 // Downloads-only mode must not traverse the entire retained
                 // range again as a local processing job.
                 return (lastResult, acquisitionLimited, "", "Downloads-only pass finished; model processing is paused.");
             }
-            var retainedPlan = await _worker.GetLibraryResumePlanAsync(
-                PersistedOutputDirectory(), cancellationToken);
+            if (retainedPlan.Days.Any(day => day.FeedId == schedule.FeedId && day.NeedsNetwork))
+            {
+                retainedPlan = await _worker.GetLibraryResumePlanAsync(
+                    PersistedOutputDirectory(), cancellationToken, schedule.FeedId,
+                    schedule.Job.StartDate, schedule.Job.EndDate);
+            }
             var nextLocalDay = retainedPlan.Days
                 .Where(day => day.FeedId == schedule.FeedId && day.NeedsLocalProcessing
                     && !day.AutomaticProcessingDeferred
@@ -6950,6 +6939,12 @@ public sealed partial class MainWindow : Window
                             lastResult.PendingProcessingDays.Add(day.ArchiveDate);
                         AppendLog($"New audio for {day.FeedName} on {day.ArchiveDate} is retained. Next automatic speaker/transcript update: {day.AutomaticProcessingNotBefore}. Finish locally can update it now.");
                     }
+                }
+                if (batched.Count > 0 && !acquisitionLimited && lastResult?.MissingDays.Count == 0)
+                {
+                    var due = batched.Min(day => DateTimeOffset.Parse(day.AutomaticProcessingNotBefore));
+                    return (lastResult, false, due.ToString("O"),
+                        $"Audio retained. Next automatic speaker/transcript update: {due.LocalDateTime:g}. Source checks continue.");
                 }
                 return (lastResult, acquisitionLimited, "", "No retained model work is ready; acquisition will resume when eligible.");
             }
@@ -6979,7 +6974,8 @@ public sealed partial class MainWindow : Window
                     // Narrowing the worker range must not finalize the saved
                     // schedule while other retained days still need a turn.
                     var remainingPlan = await _worker.GetLibraryResumePlanAsync(
-                        PersistedOutputDirectory(), cancellationToken);
+                        PersistedOutputDirectory(), cancellationToken, schedule.FeedId,
+                        schedule.Job.StartDate, schedule.Job.EndDate);
                     foreach (var remaining in remainingPlan.Days.Where(day =>
                         day.FeedId == schedule.FeedId && day.NeedsLocalProcessing
                         && string.CompareOrdinal(day.ArchiveDate, schedule.Job.StartDate) >= 0
@@ -7062,13 +7058,14 @@ public sealed partial class MainWindow : Window
     }
 
     private async Task<bool> AcquireQueuedLibraryAsync(
-        CancellationToken cancellationToken, IReadOnlyList<LibraryDay>? selectedDays = null)
+        CancellationToken cancellationToken, IReadOnlyList<LibraryDay>? selectedDays = null,
+        LibraryResumePlan? plan = null)
     {
         if (_worker is null || _libraryMutationBusy)
         {
             return false;
         }
-        var plan = await _worker.GetLibraryResumePlanAsync(PersistedOutputDirectory(), cancellationToken);
+        plan ??= await _worker.GetLibraryResumePlanAsync(PersistedOutputDirectory(), cancellationToken);
         var queuedFeeds = plan.Feeds.Where(value => value.Scheduled || value.CatchUpSaved)
             .Select(value => value.FeedId).ToHashSet(StringComparer.Ordinal);
         var selected = (selectedDays ?? []).Select(value => (value.FeedId, value.ArchiveDate)).ToHashSet();
@@ -7103,6 +7100,10 @@ public sealed partial class MainWindow : Window
         _queuedAcquisitionRunning = true;
         try
         {
+            // The foreground caller just drained the same queue. Only a
+            // selected range still needs the other scheduled feeds checked.
+            if (selectedDays is null)
+                await Task.Delay(TimeSpan.FromMinutes(1), cancellationToken);
             while (!cancellationToken.IsCancellationRequested && _worker is not null)
             {
                 try
@@ -7231,8 +7232,10 @@ public sealed partial class MainWindow : Window
                 jobResult,
                 cancellationToken,
                 analyzeOverride);
-            if (jobResult?.DownloadLimited == true || jobResult?.PendingProcessingDays.Count > 0)
+            if (jobResult?.DownloadLimited == true)
                 sharedStatus = "waiting_quota";
+            else if (jobResult?.PendingProcessingDays.Count > 0)
+                sharedStatus = "waiting_processing";
             return jobResult;
         }
         catch (OperationCanceledException)

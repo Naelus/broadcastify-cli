@@ -290,7 +290,9 @@ def test_empty_archive_results_leave_backlog_without_claiming_review_coverage(tm
     today = date.today()
     now = datetime.combine(today, datetime.min.time()).astimezone() + timedelta(hours=12)
     original_snapshot = library._archive_source_snapshot
-    monkeypatch.setattr(library, "_archive_source_snapshot", lambda *args: original_snapshot(*args, now=now))
+    monkeypatch.setattr(
+        library, "_archive_source_snapshot", lambda *args, **kwargs: original_snapshot(*args, now=now, **kwargs)
+    )
     database = tmp_path / "analysis.sqlite3"
     dates = [today - timedelta(days=offset) for offset in range(6)]
     for offset, value in enumerate(dates):

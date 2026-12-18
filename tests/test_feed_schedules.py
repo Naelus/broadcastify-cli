@@ -249,6 +249,22 @@ def test_recurring_download_pass_rechecks_after_restart_and_recovers_failure(tmp
         assert store.claim_due_feed_schedule(now=now + timedelta(hours=2)) is None
 
 
+def test_batch_wait_wakes_for_source_coverage_then_the_model_deadline(tmp_path: Path) -> None:
+    now = datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc)
+    due = now + timedelta(minutes=40)
+    with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
+        saved = store.save_feed_schedule(_payload())
+        for minute in (0, 30):
+            check = now + timedelta(minutes=minute)
+            assert store.claim_due_feed_schedule(now=check)
+            store.finish_feed_schedule(
+                saved["id"], due_date=now.date().isoformat(), status="deferred",
+                next_request_at=due.isoformat(), now=check,
+            )
+            assert store.claim_due_feed_schedule(now=check + timedelta(minutes=6)) is None
+        assert store.claim_due_feed_schedule(now=due)
+
+
 def test_maintenance_defer_retries_but_explicit_cancel_is_final(
     tmp_path: Path,
 ) -> None:

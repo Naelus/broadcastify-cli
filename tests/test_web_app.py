@@ -1727,7 +1727,7 @@ def test_scheduled_catch_up_batches_current_community_update_but_processes_older
     manager._catch_up(job, {"job": request, "analyze": False})  # noqa: SLF001
 
     assert processed == [older_date.isoformat()]
-    assert job.status == "waiting_quota"
+    assert job.status == "waiting_processing"
     assert job.finished_at == ""
     assert "next automatic speaker/transcript update" in job.error
 
