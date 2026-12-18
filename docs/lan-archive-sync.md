@@ -138,6 +138,12 @@ remains usable.
 `BROADCASTIFY_LAN_BACKGROUND_SYNC` now means bounded journal processing. The
 interval no longer triggers feed-wide reconciliation.
 
+For primary storage on a multi-address NAS, set `BROADCASTIFY_LAN_ADVERTISE_URL`
+to the same local IP and port as the web listener and the Windows primary
+storage URL. The storage client uses that IP for connections to the master.
+Windows restricts daily analysis exports to that source address, even if another
+address on the same machine can retrieve audio and transcripts.
+
 ### Public Web surface and private Windows execution
 
 If a separate machine hosts an authenticated browser surface, any public tunnel

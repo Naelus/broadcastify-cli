@@ -365,7 +365,10 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
     master, storage = tmp_path / "master", tmp_path / "storage"
     day, feed, fingerprint = date(2026, 7, 13), "90001", "b" * 64
     _retained_transcribed_feed_day(master, feed, day, fingerprint)
-    monkeypatch.setenv("BROADCASTIFY_PRIMARY_URL", "http://127.0.0.1:8765")
+    # The storage service listens on a secondary address. A connection from
+    # the OS default address must not qualify for a private day export.
+    primary = "http://127.0.0.2:8765"
+    monkeypatch.setenv("BROADCASTIFY_PRIMARY_URL", primary)
     folder = Path(feed) / day.strftime("%Y%m%d") / "transcripts"
     source = next((master / folder).glob("*.json"))
     recording = source.parents[1] / (source.stem + ".mp3")
@@ -380,13 +383,27 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
     server.quiet = True
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
     thread.start()
-    client = LanArchiveSyncClient(
-        enabled=True, discovery_enabled=False, role="follower", primary_storage=True,
-        storage_database=storage / "broadcastify-analysis.sqlite3",
-        master_url=f"http://127.0.0.1:{server.server_port}",
-    )
+    monkeypatch.setenv("BROADCASTIFY_LAN_MASTER_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("BROADCASTIFY_LAN_ADVERTISE_URL", primary)
+    monkeypatch.setenv("BROADCASTIFY_LAN_SHARING", "true")
+    monkeypatch.setenv("BROADCASTIFY_LAN_DISCOVERY_ENABLED", "false")
+    monkeypatch.setenv("BROADCASTIFY_LAN_ROLE", "follower")
+    monkeypatch.setenv("BROADCASTIFY_PRIMARY_STORAGE", "true")
+    # HTTPServer otherwise waits for reverse DNS on the second loopback IP.
+    # Keep the real sockets and the master's source-address check.
+    with monkeypatch.context() as local:
+        local.setattr(socket, "getfqdn", lambda name: name)
+        follower = create_server(storage, host="127.0.0.2", port=0, working_dir=tmp_path)
     try:
-        assert client.sync_changes(storage).result_events == 1
+        other = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+        try:
+            other.request("GET", f"/api/lan/v1/review/archive?feed_id={feed}&date={day}")
+            assert other.getresponse().status == HTTPStatus.NOT_FOUND
+        finally:
+            other.close()
+        client = follower.state.master_client
+        result = client.sync_changes(storage)
+        assert result.result_events == 1, result.failures
         with AnalysisStore(client.storage_database) as store:
             replica = store.get_day(feed, day)
             assert replica["transcript_sha256"] == imported.transcript_sha256
@@ -421,6 +438,7 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
         assert any(p.read_bytes() == previous for p in published.parents[1].rglob("*.json"))
         assert client.sync_changes(storage).bytes_copied == 0
     finally:
+        follower.server_close()
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)

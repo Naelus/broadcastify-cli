@@ -2304,6 +2304,17 @@ def _publish_storage_revision(
             link.unlink(missing_ok=True)
 
 
+class _StorageSourceAdapter(requests.adapters.HTTPAdapter):
+    """Keep requests to the master on the storage node's advertised interface."""
+
+    def __init__(self, address: str) -> None:
+        self.address = address
+        super().__init__()
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, source_address=(self.address, 0), **kwargs)
+
+
 class LanArchiveSyncClient:
     """Copy blocks and coordinate one upstream downloader across LAN peers."""
 
@@ -4889,13 +4900,19 @@ class LanArchiveSyncClient:
             headers["X-Radio-Archive-LAN-Key"] = self.sync_key
         return headers
 
-    @staticmethod
-    def _lan_session() -> requests.Session:
+    def _lan_session(self) -> requests.Session:
         # LAN control/data traffic must never inherit HTTP(S)_PROXY. Besides
         # breaking source-address lease validation, a proxy would receive the
         # optional LAN key and opaque lease token.
         session = requests.Session()
         session.trust_env = False
+        # On multi-address hosts the default route can choose a different
+        # address after a reboot. Only the designated storage IP may receive
+        # review exports; never broaden that check on the master.
+        if self.primary_storage and self.producer_url:
+            address = urlparse(self.producer_url).hostname
+            if address:
+                session.mount(self.master_url + "/", _StorageSourceAdapter(address))
         return session
 
     def _inventory(

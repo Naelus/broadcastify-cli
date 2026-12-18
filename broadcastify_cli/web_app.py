@@ -2388,6 +2388,7 @@ def create_server(
         discovery_enabled=lan_discovery_enabled,
         sync_key=lan_catalog.sync_key,
         queue_enabled=False,
+        producer_url=configured_advertisement,
         role=lan_catalog.role,
         master_url=str(
             readiness_values.get("BROADCASTIFY_LAN_MASTER_URL") or ""
