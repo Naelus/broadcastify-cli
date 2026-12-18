@@ -1438,7 +1438,18 @@ public sealed partial class MainWindow
     {
         var manager = _desktopDockManager
             ?? throw new InvalidOperationException("The desktop docking manager was unavailable.");
+        // The layout matrix ends at the largest reachable size, but Resize
+        // retains the cascade offset. Windows can reposition that off-screen
+        // rectangle on a monitor change. Start the round trip fully on-screen.
+        var area = manager.CaptureSnapshot().WorkArea;
+        var floating = new RectInt32(
+            area.X + area.Width / 8, area.Y + area.Height / 8,
+            area.Width * 3 / 4, area.Height * 3 / 4);
+        AppWindow.MoveAndResize(floating);
+        await WaitForUiLayoutAsync(150);
         var baseline = manager.CaptureSnapshot();
+        Require(RectangleContains(baseline.WorkArea, baseline.WindowBounds, 8),
+            "The docking probe could not establish an on-screen floating window.");
         var monitorBaselines = manager.CaptureAvailableMonitors();
         var dpiPolicy = VerifyDpiAndWidthPolicy();
         VerifyFloatingTitleBarState("startup-floating");
@@ -1615,7 +1626,7 @@ public sealed partial class MainWindow
                 baseline.WindowBounds,
                 restored.WindowBounds,
                 12),
-            "Unpin did not restore the prior floating bounds.");
+            $"Unpin changed floating bounds from {baseline.WindowBounds} to {restored.WindowBounds}.");
 
         var presenter = AppWindow.Presenter as OverlappedPresenter
             ?? throw new InvalidOperationException(
