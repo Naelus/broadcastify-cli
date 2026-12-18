@@ -846,8 +846,10 @@ public sealed partial class MainWindow : Window
         var visible = LibraryPage.Visibility == Visibility.Visible;
         var busy = _pipelineCancellation is not null || _exclusiveJobRunning
             || _queuedAcquisitionRunning || _showingSharedJob;
+        // The timer itself supplies the ten-second cadence. Measuring it
+        // again from the end of an audit would skip the next active tick.
         var interval = busy
-            ? TimeSpan.FromSeconds(visible ? 10 : 30)
+            ? (visible ? TimeSpan.Zero : TimeSpan.FromSeconds(30))
             : TimeSpan.FromMinutes(visible ? 2 : 5);
         if ((sharedWasRunning && !_showingSharedJob) || DateTime.UtcNow - _lastWorkflowRefreshUtc >= interval)
         {

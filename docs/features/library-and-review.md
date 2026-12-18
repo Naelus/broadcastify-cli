@@ -70,8 +70,9 @@ spends an archive-media request. Today's snapshot becomes eligible for a
 refresh after 30 minutes; it is refreshed only by an explicit/scheduled guarded
 resume.
 
-The Library refreshes its counts and coverage every ten seconds while open,
-including during long background jobs. Refreshes do not overlap or interrupt
+The open Library refreshes its counts and coverage every ten seconds during
+active jobs and every two minutes when idle. Background workflow updates on
+other pages use a longer interval. Refreshes do not overlap or interrupt
 recording playback. **Backlog** counts unfinished feed-days, not processing
 operations: combining audio can advance a day without removing it from the
 count while transcription, speaker labels, or analysis remain. The summary
