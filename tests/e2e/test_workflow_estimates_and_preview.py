@@ -20,6 +20,47 @@ from tests.e2e.test_product_workflows import _retained_analyzed_day
 pytestmark = pytest.mark.usefixtures("fast_server_shutdown")
 
 
+def test_idle_estimate_reuses_only_unchanged_finished_days(tmp_path, monkeypatch):
+    from pathlib import Path
+    from broadcastify_cli.library import LibraryEstimateCache, scan_local_library
+
+    root = tmp_path / "library"
+    database = root / "broadcastify-analysis.sqlite3"
+    day = date.today() - timedelta(days=8)
+    audio = _retained_analyzed_day(root, database, "90001", day, location="Main", start_seconds=10)
+    transcript = audio.parent / "transcripts" / (audio.stem + ".json")
+    cache = LibraryEstimateCache()
+
+    def estimate():
+        return scan_local_library(root, database, _estimate_cache=cache)[0]
+
+    initial = estimate()
+    assert initial["is_complete"]
+    original_open = Path.open
+    with monkeypatch.context() as guard:
+        def no_reread(path, *args, **kwargs):
+            if path == transcript:
+                pytest.fail("Idle ETA reread the completed transcript")
+            return original_open(path, *args, **kwargs)
+        guard.setattr(Path, "open", no_reread)
+        assert estimate() == initial
+
+    # A second process can commit to the WAL without touching the main DB.
+    with AnalysisStore(database) as writer:
+        writer.connection.execute("DELETE FROM embeddings")
+        writer.connection.commit()
+        assert not estimate()["has_search_index"]
+    _retained_analyzed_day(root, database, "90001", day, location="Main", start_seconds=10)
+    assert estimate()["is_complete"]
+    original = transcript.read_bytes()
+    transcript.write_bytes(original + b" ")
+    assert estimate()["evidence_update_pending"]
+    transcript.write_bytes(original)
+    assert estimate()["is_complete"]
+    (audio.parent / f"{day:%Y%m%d}1200-123-90001.mp3").write_bytes(b"new source")
+    assert estimate()["has_stale_combined"]
+
+
 def test_whole_backlog_eta_is_shared_and_does_not_treat_a_schedule_as_a_worker(tmp_path, monkeypatch):
     from broadcastify_cli.archive_cache import remember_complete_archive_day
     for name in list(os.environ):

@@ -59,6 +59,7 @@ from .lan_sync import (
     normalize_peer_urls,
 )
 from .library import (
+    LibraryEstimateCache,
     build_library_feed_coverage,
     build_library_workflow,
     build_library_resume_plan,
@@ -641,6 +642,7 @@ class JobManager:
         self._overview = {"state":"learning", "message":"Inspecting the entire catch-up backlog"}
         self._overview_at = 0.0
         self._overview_busy = False
+        self._overview_days = LibraryEstimateCache()
         # Recovery publishes the whole saved queue before any thread can claim it.
         with self._lock:
             self._restore_jobs()
@@ -774,7 +776,9 @@ class JobManager:
                 self._overview_busy = True
                 def inspect():
                     try:
-                        days = scan_local_library(self.output_dir, self.database_path)
+                        days = scan_local_library(
+                            self.output_dir, self.database_path, _estimate_cache=self._overview_days
+                        )
                         with AnalysisStore(self.database_path) as store:
                             schedules = store.list_feed_schedules()
                             catchups = store.list_library_catchups()

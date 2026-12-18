@@ -282,6 +282,14 @@ confident finish time. Paused/failed work and stale or disconnected master data
 also hide finish times; estimates older than two minutes are treated as stale.
 An estimate only describes remaining planned work and never determines whether
 a feed-day or saved evidence is complete.
+
+The whole-library estimate reuses verified historical days in memory while
+their source files, transcript and indexed state are unchanged. It rechecks
+today, the previous two days and unfinished work on every refresh. Database
+changes (including an active SQLite write-ahead log) force a recount, and the
+estimate drops its cached checks after one hour or a restart. Review, recovery,
+acquisition and processing continue to check the underlying evidence directly.
+
 Completing one day's analysis indexes only that feed-day. Asking a question
 indexes only the question-ready dates in the selected feed/range. Cached index
 checks do not load an embedding model. An interrupted index resumes from its

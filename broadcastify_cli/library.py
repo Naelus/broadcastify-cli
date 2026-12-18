@@ -6,7 +6,7 @@ import re
 import shutil
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -1576,6 +1576,55 @@ def _state_for_day(
     }
 
 
+@dataclass
+class LibraryEstimateCache:
+    """Owned by one ETA worker. Never used by acquisition, review or resume."""
+
+    revision: tuple | None = None
+    indexed: dict[tuple[str, date], dict[str, Any]] = field(default_factory=dict)
+    complete: dict[Path, tuple[tuple, dict[str, Any]]] = field(default_factory=dict)
+    checked_at: float = field(default_factory=time.monotonic)
+
+    def database_revision(self, database: Path) -> tuple | None:
+        # A live WAL can contain commits not reflected in the main file.
+        # Recount in that case; don't pin an open connection between polls.
+        # Bound reuse even if a third-party tool restores file timestamps.
+        if time.monotonic() - self.checked_at >= 3600:
+            self.complete.clear()
+            self.revision = None
+            self.checked_at = time.monotonic()
+        try:
+            info = database.stat()
+            wal = database.with_name(database.name + "-wal")
+            if wal.exists() and wal.stat().st_size:
+                return None
+            return (database, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        except OSError:
+            return None
+
+
+def _estimate_day_stamp(directory: Path, stored: dict[str, Any]) -> tuple | None:
+    """Cheap invalidation for display estimates only, never a completion proof."""
+    try:
+        transcript = Path(stored["transcript_path"])
+        stem = f"combined_{directory.parent.name}_{directory.name}"
+        if (transcript != directory / "transcripts" / f"{stem}.json"
+                or Path(stored["audio_path"]) != directory / f"{stem}.mp3"
+                or (stored.get("manifest_path") and Path(stored["manifest_path"]) != directory / f"{stem}.manifest.json")):
+            return None  # External/legacy layouts need the normal evidence checks.
+        info = transcript.stat()
+        with os.scandir(directory) as entries:
+            files = []
+            for entry in entries:
+                if entry.name.lower().endswith((".mp3", ".json")):
+                    stat = entry.stat()
+                    files.append((entry.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            files.sort()
+        return (stored, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, files)
+    except (OSError, KeyError, TypeError):
+        return None
+
+
 def scan_local_library(
     output_dir: str | Path = "archives",
     database_path: str | Path | None = None,
@@ -1583,22 +1632,34 @@ def scan_local_library(
     feed_id: str | None = None,
     start_date: date | None = None,
     end_date: date | None = None,
+    _estimate_cache: LibraryEstimateCache | None = None,
 ) -> list[dict[str, Any]]:
-    """Read fresh retained state, inspecting only the requested feed and dates."""
+    """Inspect retained state. Only the whole-library display estimate may reuse prior checks."""
 
     if feed_id is not None and not feed_id.isdigit():
         raise ValueError("Feed ID must contain only digits.")
     output_root = Path(output_dir)
+    if feed_id is not None or start_date is not None or end_date is not None:
+        _estimate_cache = None
+    elif _estimate_cache is not None:
+        output_root = output_root.resolve()
     cleanup_pending_library_deletions(output_root)
     database = Path(database_path) if database_path else output_root / "broadcastify-analysis.sqlite3"
     with AnalysisStore(database) as store:
-        stored_days = {
-            (str(value["feed_id"]), date.fromisoformat(str(value["archive_date"]))): value
-            for value in store.list_days(
-                feed_id, start_date=start_date, end_date=end_date,
-                embedding_model=DEFAULT_EMBEDDING_MODEL,
-            )
-        }
+        revision = _estimate_cache.database_revision(database) if _estimate_cache else None
+        if _estimate_cache and revision is not None and revision == _estimate_cache.revision:
+            stored_days = _estimate_cache.indexed
+        else:
+            stored_days = {
+                (str(value["feed_id"]), date.fromisoformat(str(value["archive_date"]))): value
+                for value in store.list_days(
+                    feed_id, start_date=start_date, end_date=end_date,
+                    embedding_model=DEFAULT_EMBEDDING_MODEL,
+                )
+            }
+            if _estimate_cache:
+                _estimate_cache.revision = revision
+                _estimate_cache.indexed = stored_days
         feed_names = _friendly_feed_names(store)
 
     keys = set(stored_days)
@@ -1625,21 +1686,34 @@ def scan_local_library(
                 ):
                     keys.add((feed_directory.name, archive_date))
 
+    # Only the background whole-library ETA may reuse closed, verified days.
+    # Keep recent source clocks and all unfinished work live on every pass.
+    closed_before = date.today() - timedelta(days=2)
+    reusable = {}
     results = []
     for feed_id, archive_date in keys:
         day_directory = (
             output_root / feed_id / archive_date.strftime("%Y%m%d")
         )
+        stored = stored_days.get((feed_id, archive_date))
+        stamp = None
+        if _estimate_cache is not None and stored and archive_date < closed_before:
+            stamp = _estimate_day_stamp(day_directory, stored)
+            cached = _estimate_cache.complete.get(day_directory)
+            if stamp is not None and cached and cached[0] == stamp:
+                reusable[day_directory] = cached
+                day = cached[1].copy()
+                if feed_names.get(feed_id):
+                    day["feed_name"] = feed_names[feed_id]
+                results.append(day)
+                continue
         cleanup_orphaned_audio_work_files(day_directory)
-        results.append(
-            _state_for_day(
-                output_root,
-                feed_id,
-                archive_date,
-                stored_days.get((feed_id, archive_date)),
-                feed_names.get(feed_id, ""),
-            )
-        )
+        day = _state_for_day(output_root, feed_id, archive_date, stored, feed_names.get(feed_id, ""))
+        if stamp is not None and day["is_complete"] and not day["needs_network"]:
+            reusable[day_directory] = (stamp, day.copy())
+        results.append(day)
+    if _estimate_cache is not None:
+        _estimate_cache.complete = reusable
     return sorted(results, key=lambda value: (value["archive_date"], value["feed_id"]), reverse=True)
 
 
