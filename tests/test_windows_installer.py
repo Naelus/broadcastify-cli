@@ -88,6 +88,29 @@ def test_scratch_with_junction_is_preserved_and_blocks_another_run(tmp_path: Pat
     assert len(list((tmp_path / ".tmp").glob("scratch-*/review"))) == 1
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+@pytest.mark.parametrize("protected", ["pre-migration.sqlite3", "open-model.gguf"])
+def test_benchmark_leaves_whole_run_for_recovery(tmp_path: Path, protected: str) -> None:
+    _scratch_job(tmp_path, rf"""
+        $handles = [Collections.Generic.List[IO.FileStream]]::new()
+        try {{
+            & .\scripts\with_scratch.ps1 benchmark {{
+                param($work)
+                New-Item -ItemType File -Path (Join-Path $work "context.txt")
+                $file = New-Item -ItemType File -Path (Join-Path $work "{protected}")
+                if ($file.Extension -eq ".gguf") {{
+                    $handles.Add([IO.File]::Open($file.FullName, "Open", "Read", "None"))
+                }}
+            }}
+        }} finally {{
+            foreach ($handle in $handles) {{ $handle.Dispose() }}
+        }}
+    """)
+    [run] = (tmp_path / ".tmp").glob("scratch-*")
+    assert (run / protected).is_file()
+    assert (run / "context.txt").is_file()
+
+
 def _scan_release(
     stage: Path,
     *arguments: str,

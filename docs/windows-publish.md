@@ -74,7 +74,10 @@ For example, given a local probe that accepts a workspace argument:
 
 Only this invocation's new `.tmp/scratch-<kind>-<id>` is disposable, on
 success or failure. A hard stop, locked files or a junction can leave a run
-behind. The next job of the same kind stops and reports the path. Check for
+behind. Benchmarks check for open files and recognizable library, credential
+and recovery names before removing anything. Keep all real data and backups
+outside scratch regardless. The next job of the same kind stops and reports
+the path if a previous workspace remains. Check for
 an active process and inspect the contents before moving any orphan to a
 separate review location. Never clear `.tmp` wholesale: legacy version stages,
 benchmark folders, recordings and recovery snapshots are not managed by this

@@ -56,6 +56,19 @@ finally {
                 if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                     throw "Found a link or junction in scratch."
                 }
+                # Unlike packaging, a one-off probe has no fixed output schema.
+                # Stop before removing anything if it wrote state that might
+                # be needed for recovery or left a child process using a file.
+                if ($Kind -eq "benchmark" -and $child.FullName -ne $marker) {
+                    if ($child.Name -match '(^|[._-])(backups?|recovery|snapshots?)([._-]|$)' -or
+                        $child.Name -match '^(archives?|library|account-sessions|settings\.json|cookies\.json|\.env(\..*)?)$' -or
+                        $child.Name -match '\.(bak|enc|sqlite3?|db)(-(shm|wal|journal))?$') {
+                        throw "Found possible library, credential or recovery material."
+                    }
+                    if ($child -is [IO.FileInfo]) {
+                        [IO.File]::Open($child.FullName, "Open", "Read", "None").Dispose()
+                    }
+                }
                 if ($child -is [IO.DirectoryInfo]) { $pending.Push($child) }
             }
         }
