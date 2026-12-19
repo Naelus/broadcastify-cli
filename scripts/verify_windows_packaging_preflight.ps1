@@ -110,7 +110,9 @@ $packagingScripts = @(
     "run_windows_ui_e2e.ps1",
     "stop_windows_desktop_for_maintenance.ps1",
     "verify_windows_packaging_preflight.ps1",
-    "verify_windows_publish.ps1"
+    "verify_windows_publish.ps1",
+    "verify_windows_task_recovery.ps1",
+    "with_scratch.ps1"
 )
 foreach ($name in $packagingScripts) {
     $path = Join-Path $root "scripts\$name"

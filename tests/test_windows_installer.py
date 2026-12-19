@@ -1,13 +1,91 @@
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
 from xml.etree import ElementTree
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _scratch_job(project: Path, action: str) -> None:
+    scripts = project / "scripts"
+    scripts.mkdir()
+    shutil.copy(ROOT / "scripts" / "with_scratch.ps1", scripts)
+    result = subprocess.run(
+        [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'\n" + action + "\nWrite-Output 'completed'",
+        ],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows packaging")
+def test_only_current_scratch_is_released_on_success_and_failure(tmp_path: Path) -> None:
+    protected = [
+        tmp_path / name
+        for name in (
+            "archives/day.mp3", ".tmp/backup.sqlite3", ".tmp/perf107/model.gguf",
+            ".tmp/windows-installer/1.2.3/app/existing.exe", ".tmp/installer-cache/tool.zip",
+        )
+    ]
+    for path in protected:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+    _scratch_job(tmp_path, r"""
+        & .\scripts\with_scratch.ps1 installer {
+            param($work)
+            $app = New-Item -ItemType Directory -Path (Join-Path $work "app")
+            $file = New-Item -ItemType File -Path (Join-Path $app.FullName "payload")
+            Copy-Item -LiteralPath $file.FullName -Destination .\setup.exe
+        }
+        try {
+            & .\scripts\with_scratch.ps1 benchmark {
+                param($work)
+                New-Item -ItemType File -Path (Join-Path $work "model.gguf")
+                throw "interrupted probe"
+            }
+            throw "lost the original error"
+        } catch {
+            if ($_.Exception.Message -ne "interrupted probe") { throw }
+        }
+    """)
+    assert (tmp_path / "setup.exe").is_file()
+    assert not list((tmp_path / ".tmp").glob("scratch-*"))
+    assert all(path.read_bytes() == b"keep" for path in protected)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junction safety")
+def test_scratch_with_junction_is_preserved_and_blocks_another_run(tmp_path: Path) -> None:
+    library = tmp_path / "archives"
+    library.mkdir()
+    recording = library / "day.mp3"
+    recording.write_bytes(b"original")
+    _scratch_job(tmp_path, r"""
+        & .\scripts\with_scratch.ps1 installer {
+            param($work)
+            New-Item -ItemType File -Path (Join-Path $work "review")
+            New-Item -ItemType Junction -Path (Join-Path $work "linked") -Target (Resolve-Path .\archives)
+        }
+        try {
+            & .\scripts\with_scratch.ps1 installer { throw "unexpected retry" }
+            throw "retry was not blocked"
+        } catch {
+            if ($_.Exception.Message -notlike "*Review this path*") { throw }
+        }
+    """)
+    assert recording.read_bytes() == b"original"
+    assert len(list((tmp_path / ".tmp").glob("scratch-*/review"))) == 1
 
 
 def _scan_release(

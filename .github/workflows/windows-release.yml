@@ -75,20 +75,15 @@ jobs:
           }
           "value=$requested" >> $env:GITHUB_OUTPUT
 
-      - name: Build installer
+      - name: Build installer and verify staged startup and crash recovery
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.value }}
         run: |
           .\scripts\build_windows_installer.ps1 `
             -Version $env:RELEASE_VERSION `
-            -BuildPython (Get-Command python.exe).Source
-
-      - name: Verify independent startup and crash recovery
-        shell: pwsh
-        run: |
-          .\scripts\verify_windows_task_recovery.ps1 `
-            -Executable (Resolve-Path '.\.tmp\windows-installer\${{ steps.version.outputs.value }}\app\Broadcastify Desktop.exe')
+            -BuildPython (Get-Command python.exe).Source `
+            -VerifyTaskRecovery
 
       - name: Exercise installer lifecycle
         shell: pwsh

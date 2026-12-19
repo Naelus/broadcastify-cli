@@ -10,6 +10,12 @@ identity unchanged.
   quota ledgers, settings, and encrypted credentials across upgrades and fixes.
 - Never stage `.env`, credential/session stores, local archives, model caches,
   diagnostics containing secrets, or machine-specific working notes.
+- Use `scripts/with_scratch.ps1 -Kind benchmark -Action { param($work) ... }`
+  for Windows probes and one-off comparisons. Put disposable model downloads,
+  extracted tools and **copies** of sample inputs under the supplied directory;
+  save only compact results elsewhere. Never move originals, backups, live
+  libraries or shared caches into scratch. Never bulk-clean `.tmp`: ignored
+  does not mean disposable. Review interrupted runs before starting another.
 - Test archive planning, resume, and quota behavior with temporary files,
   fakes, or cached fixtures. Do not spend live Broadcastify requests in tests.
 - Keep archive requests sequential and behind the persistent rolling guard:

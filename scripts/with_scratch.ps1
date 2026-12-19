@@ -1,0 +1,71 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][ValidateSet("installer", "benchmark")][string]$Kind,
+    [Parameter(Mandatory = $true)][scriptblock]$Action
+)
+
+# No path or "clean old runs" option: only the calling job's new directory
+# is disposable. A killed job must not silently start another pile of stages.
+$ErrorActionPreference = "Stop"
+$repo = [IO.DirectoryInfo]::new((Join-Path $PSScriptRoot ".."))
+$tempRoot = [IO.DirectoryInfo]::new((Join-Path $repo.FullName ".tmp"))
+$prefix = "scratch-$($Kind.ToLowerInvariant())-"
+
+function Assert-PlainDirectory([IO.DirectoryInfo]$Directory) {
+    for ($item = $Directory; $null -ne $item; $item = $item.Parent) {
+        $attributes = [IO.File]::GetAttributes($item.FullName)
+        if (-not ($attributes -band [IO.FileAttributes]::Directory) -or
+            ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Not a plain directory: $($item.FullName)"
+        }
+    }
+}
+
+Assert-PlainDirectory $repo
+$tempRoot.Create()
+Assert-PlainDirectory $tempRoot
+foreach ($previous in $tempRoot.EnumerateFileSystemInfos("$prefix*")) {
+    throw "Active or interrupted $Kind job. Review this path before retrying: $($previous.FullName)"
+}
+
+$name = $prefix + [guid]::NewGuid().ToString("N").Substring(0, 12)
+$work = Join-Path $tempRoot.FullName $name
+New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+Assert-PlainDirectory ([IO.DirectoryInfo]::new($work))
+# Hold an exclusive ownership marker through the job. It is outside the
+# packaged application and prevents directory replacement on Windows.
+$marker = Join-Path $work ([guid]::NewGuid().ToString("N"))
+$owner = [IO.File]::Open($marker, "CreateNew", "Write", "None")
+try {
+    & $Action $work
+}
+finally {
+    try {
+        $root = [IO.DirectoryInfo]::new($work)
+        Assert-PlainDirectory $root
+        if ($root.Parent.FullName -ne $tempRoot.FullName -or $root.Name -cne $name -or
+            -not [IO.File]::Exists($marker)) {
+            throw "Scratch ownership changed."
+        }
+        # Inspect one level at a time; never follow a junction, including
+        # on Windows PowerShell 5.1. Leave the entire run for review on doubt.
+        $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+        $pending.Push($root)
+        while ($pending.Count) {
+            foreach ($child in $pending.Pop().EnumerateFileSystemInfos()) {
+                if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Found a link or junction in scratch."
+                }
+                if ($child -is [IO.DirectoryInfo]) { $pending.Push($child) }
+            }
+        }
+        $owner.Dispose()
+        Remove-Item -LiteralPath $root.FullName -Recurse -Force -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Scratch cleanup incomplete. Review $work before retrying. $($_.Exception.Message)"
+    }
+    finally {
+        $owner.Dispose()
+    }
+}

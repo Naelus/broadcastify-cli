@@ -51,6 +51,35 @@ Output:
 dist/windows/BroadcastifyDesktop-<version>-win-x64-setup.exe
 ```
 
+Normal builds keep the installer and the small, checksum-verified
+`.tmp/installer-cache`, not another expanded application and toolchain. The
+CI-only `-VerifyTaskRecovery` check runs on the staged executable before it
+goes away. To keep an unpacked app **instead** of an installer, use
+`-SkipInstaller`; the returned `application_directory` is
+`<output>/BroadcastifyDesktop-<version>-win-x64` on the build drive. Existing
+deliverables are never replaced. Use a fresh output directory for verification.
+
+Installer builds and one-off benchmarks use `scripts/with_scratch.ps1`.
+Pass the new path explicitly to every probe, including download and extraction
+steps. Finish child processes before returning; save small results outside it.
+For example, given a local probe that accepts a workspace argument:
+
+```powershell
+.\scripts\with_scratch.ps1 -Kind benchmark -Action {
+    param($work)
+    & $python $probe --work-dir $work
+    if ($LASTEXITCODE) { throw "Probe failed ($LASTEXITCODE)" }
+}
+```
+
+Only this invocation's new `.tmp/scratch-<kind>-<id>` is disposable, on
+success or failure. A hard stop, locked files or a junction can leave a run
+behind. The next job of the same kind stops and reports the path. Check for
+an active process and inspect the contents before moving any orphan to a
+separate review location. Never clear `.tmp` wholesale: legacy version stages,
+benchmark folders, recordings and recovery snapshots are not managed by this
+helper. Old setup files in `dist` are rollback artifacts, not scratch.
+
 The application stage contains:
 
 ```text

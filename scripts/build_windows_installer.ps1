@@ -6,7 +6,8 @@ param(
     [string]$InnoCompiler = "",
     [string]$CacheDirectory = "",
     [switch]$BundleLocalEnv,
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [switch]$VerifyTaskRecovery
 )
 
 $ErrorActionPreference = "Stop"
@@ -193,19 +194,31 @@ Write-Host (
     "$($preflightResult.powershell) with Python $($preflightResult.python)."
 )
 $cache = [System.IO.Path]::GetFullPath($CacheDirectory)
-$stageRoot = Assert-ChildPath `
-    (Join-Path $repositoryRoot ".tmp") `
-    (Join-Path $repositoryRoot ".tmp\windows-installer\$Version")
+if ($VerifyTaskRecovery -and ($SkipInstaller -or $env:GITHUB_ACTIONS -ine "true")) {
+    throw "Startup recovery verification is restricted to installer builds on isolated CI."
+}
+$installer = Join-Path $output "BroadcastifyDesktop-$Version-win-x64-setup.exe"
+$portable = Join-Path $output "BroadcastifyDesktop-$Version-win-x64"
+$deliverable = if ($SkipInstaller) { $portable } else { $installer }
+if (Test-Path -LiteralPath $deliverable) {
+    throw "Preserving existing build output. Choose a new version or output directory: $deliverable"
+}
+if ($SkipInstaller -and [IO.Path]::GetPathRoot($output) -ne [IO.Path]::GetPathRoot($repositoryRoot)) {
+    throw "Choose an output directory on the build drive for the portable app."
+}
+
+$buildStage = {
+param([string]$stageRoot)
+
+[IO.Directory]::CreateDirectory($output) | Out-Null
+[IO.Directory]::CreateDirectory($cache) | Out-Null
 $application = Join-Path $stageRoot "app"
 $pythonRoot = Join-Path $application "runtime\python"
 $sitePackages = Join-Path $pythonRoot "Lib\site-packages"
 $toolsRoot = Join-Path $application "runtime\tools"
 $bootstrapRoot = Join-Path $application "runtime\bootstrap"
 
-if (Test-Path -LiteralPath $stageRoot) {
-    Remove-Item -LiteralPath $stageRoot -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $application, $output, $cache | Out-Null
+New-Item -ItemType Directory -Path $application | Out-Null
 
 $ffmpegArchive = Get-VerifiedDownload `
     -Uri $ffmpegUrl `
@@ -673,42 +686,61 @@ if (-not $BundleLocalEnv) {
 }
 
 if ($SkipInstaller) {
+    # Only the verified portable app is a deliverable, not the tool extractions.
+    [IO.Directory]::Move($application, $portable)
     [pscustomobject]@{
         version = $Version
         source_commit = $sourceCommit
-        application_directory = $application
+        application_directory = $portable
         installer = $null
         private_environment = [bool]$BundleLocalEnv
-        embedded_python = $embeddedPython
-        bundled_ffmpeg = (Join-Path $toolsRoot "ffmpeg.exe")
+        embedded_python = (Join-Path $portable "runtime\python\python.exe")
+        bundled_ffmpeg = (Join-Path $portable "runtime\tools\ffmpeg.exe")
     }
     return
 }
 
+# Never let an interrupted compiler publish a partial setup or replace a backup.
+$compiled = Join-Path $stageRoot ([IO.Path]::GetFileName($installer))
 & $compiler `
     "/DMyAppVersion=$Version" `
     "/DMyAppVersionNumeric=$numericVersion" `
     "/DSourceDir=$application" `
-    "/DOutputDir=$output" `
+    "/DOutputDir=$stageRoot" `
     $innoScript
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
 }
-$installer = Join-Path $output "BroadcastifyDesktop-$Version-win-x64-setup.exe"
-if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
-    throw "Inno Setup did not produce the expected installer: $installer"
+if (-not (Test-Path -LiteralPath $compiled -PathType Leaf)) {
+    throw "Inno Setup did not produce the expected installer: $compiled"
 }
+if ($VerifyTaskRecovery) {
+    & (Join-Path $repositoryRoot "scripts\verify_windows_task_recovery.ps1") `
+        -Executable (Join-Path $application "Broadcastify Desktop.exe")
+}
+[IO.File]::Move($compiled, $installer)
 
 [pscustomobject]@{
     version = $Version
     source_commit = $sourceCommit
-    application_directory = $application
+    application_directory = $null
     installer = $installer
     installer_sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
     installer_bytes = (Get-Item -LiteralPath $installer).Length
     private_environment = [bool]$BundleLocalEnv
-    embedded_python = $embeddedPython
-    bundled_ffmpeg = (Join-Path $toolsRoot "ffmpeg.exe")
+    embedded_python = $null
+    bundled_ffmpeg = $null
     pruned_test_tree_count = $prunableRuntimeTests.Count
     pruned_test_bytes = $prunedRuntimeTestBytes
+}
+}
+
+$priorFfmpeg = $env:FFMPEG_PATH
+$priorFfprobe = $env:FFPROBE_PATH
+try {
+    & (Join-Path $PSScriptRoot "with_scratch.ps1") -Kind installer -Action $buildStage
+}
+finally {
+    $env:FFMPEG_PATH = $priorFfmpeg
+    $env:FFPROBE_PATH = $priorFfprobe
 }
