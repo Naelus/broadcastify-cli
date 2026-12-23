@@ -73,8 +73,11 @@ For example, given a local probe that accepts a workspace argument:
 ```
 
 Only this invocation's new `.tmp/scratch-<kind>-<id>` is disposable, on
-success or failure. A hard stop, locked files or a junction can leave a run
-behind. Benchmarks check for open files and recognizable library, credential
+success or failure. An installer build fails if its expanded stage cannot be
+removed, even when the finished setup file was already published. Keep that
+file and review the reported path before retrying. If compilation failed too,
+its error remains primary. A hard stop, locked files or a junction can leave a
+run behind. Benchmarks check for open files and recognizable library, credential
 and recovery names before removing anything. Keep all real data and backups
 outside scratch regardless. The next job of the same kind stops and reports
 the path if a previous workspace remains. Check for
@@ -82,6 +85,11 @@ an active process and inspect the contents before moving any orphan to a
 separate review location. Never clear `.tmp` wholesale: legacy version stages,
 benchmark folders, recordings and recovery snapshots are not managed by this
 helper. Old setup files in `dist` are rollback artifacts, not scratch.
+
+Reuse a verified installer for rollback. Do not archive a second unpacked
+copy. Keep temporary release downloads used for comparison inside benchmark
+scratch. Matching version numbers alone do not establish equivalence: retain
+any legacy stage without a verified installer covering all its files.
 
 The application stage contains:
 

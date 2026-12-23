@@ -72,10 +72,15 @@ def test_scratch_with_junction_is_preserved_and_blocks_another_run(tmp_path: Pat
     recording = library / "day.mp3"
     recording.write_bytes(b"original")
     _scratch_job(tmp_path, r"""
-        & .\scripts\with_scratch.ps1 installer {
-            param($work)
-            New-Item -ItemType File -Path (Join-Path $work "review")
-            New-Item -ItemType Junction -Path (Join-Path $work "linked") -Target (Resolve-Path .\archives)
+        try {
+            & .\scripts\with_scratch.ps1 installer {
+                param($work)
+                New-Item -ItemType File -Path (Join-Path $work "review")
+                New-Item -ItemType Junction -Path (Join-Path $work "linked") -Target (Resolve-Path .\archives)
+            }
+            throw "packaging reported success with an abandoned stage"
+        } catch {
+            if ($_.Exception.Message -notlike "*Scratch cleanup incomplete*scratch-installer-*") { throw }
         }
         try {
             & .\scripts\with_scratch.ps1 installer { throw "unexpected retry" }

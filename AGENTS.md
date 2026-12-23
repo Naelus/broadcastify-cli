@@ -16,6 +16,10 @@ identity unchanged.
   save only compact results elsewhere. Never move originals, backups, live
   libraries or shared caches into scratch. Never bulk-clean `.tmp`: ignored
   does not mean disposable. Review interrupted runs before starting another.
+- Keep one finished installer per release, not unpacked rollback trees. Use
+  the existing installer if it matches; keep temporary release downloads in
+  job-owned scratch. Request a portable build only as an explicit deliverable.
+  Do not delete unique builds or replace an existing installer to save space.
 - Test archive planning, resume, and quota behavior with temporary files,
   fakes, or cached fixtures. Do not spend live Broadcastify requests in tests.
 - Keep archive requests sequential and behind the persistent rolling guard:

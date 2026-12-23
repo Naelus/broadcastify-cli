@@ -36,8 +36,10 @@ Assert-PlainDirectory ([IO.DirectoryInfo]::new($work))
 # packaged application and prevents directory replacement on Windows.
 $marker = Join-Path $work ([guid]::NewGuid().ToString("N"))
 $owner = [IO.File]::Open($marker, "CreateNew", "Write", "None")
+$completed = $false
 try {
     & $Action $work
+    $completed = $true
 }
 finally {
     try {
@@ -76,7 +78,11 @@ finally {
         Remove-Item -LiteralPath $root.FullName -Recurse -Force -ErrorAction Stop
     }
     catch {
-        Write-Warning "Scratch cleanup incomplete. Review $work before retrying. $($_.Exception.Message)"
+        # A published installer must not silently leave another expanded app.
+        # If packaging already failed, preserve that error as the primary one.
+        $message = "Scratch cleanup incomplete. Review $work before retrying. $($_.Exception.Message)"
+        if ($Kind -eq "installer" -and $completed) { throw $message }
+        Write-Warning $message
     }
     finally {
         $owner.Dispose()
