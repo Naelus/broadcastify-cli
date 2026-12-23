@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from copy import deepcopy
@@ -14,6 +15,7 @@ from broadcastify_cli.analysis import (
     LlamaServerProcess,
     PROMPT_VERSION,
     RangeQuestionAnswerer,
+    SemanticIndexer,
     WINDOW_PROMPT_VERSION,
     WeeklySummaryAnalyzer,
     archive_datetime_for_offset,
@@ -184,11 +186,76 @@ def test_question_keeps_one_revision_during_concurrent_import(tmp_path: Path) ->
 
         result = RangeQuestionAnswerer(store, SnapshotClient(), ImportDuringSearch()).ask(
             "90001", archive_date, archive_date, "dispatch")
+        assert any("06:00-11:59 archive time=1" in p["description"] for p in result["patterns"])
         assert result["retrieved"][0]["text"].endswith("Original dispatch report.")
         assert store.get_passages("90001", archive_date, archive_date)[0]["text"].endswith("New dispatch report.")
         saved = json.loads(store.connection.execute("SELECT evidence_json FROM qa_history").fetchone()[0])
         assert saved[0]["text"].endswith("Original dispatch report.")
         assert saved[0]["transcript_sha256"] == result["retrieved"][0]["transcript_sha256"]
+
+def test_vector_ranking_refills_stale_hits_and_respects_day_scope(tmp_path: Path) -> None:
+    import numpy as np
+
+    class LocalEmbedding:
+        def query_embed(self, queries):
+            yield np.array([1, 0], dtype=np.float32)
+
+    first, second = date(2026, 1, 1), date(2026, 1, 2)
+    transcript = tmp_path / "radio.json"
+    with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
+        transcript.write_text(json.dumps({"segments": [
+            {"start": 300 * i, "end": 300 * i + 1, "text": f"dispatch number {i}"}
+            for i in range(60)
+        ]}), encoding="utf-8")
+        for day in (first, second):
+            store.import_transcript("90001", day, transcript)
+        vectors = []
+        for day in (first, second):
+            passages = store.get_passages("90001", day, day)
+            for i, row in enumerate(passages):
+                good = day == second and i >= len(passages) - 2
+                vector = np.array([1, int(good)], dtype=np.float32).tobytes()
+                words = ("passage: " + row["text"]).encode()
+                vectors.append((row["id"], hashlib.sha256(words).hexdigest(), 2, vector))
+        store.save_embeddings("passage", vectors, "offline")
+        with store.transaction() as db:
+            db.execute("UPDATE embeddings SET text_sha256='stale' WHERE entity_id BETWEEN ? AND ?",
+                       (passages[0]["id"], passages[-3]["id"]))
+        index = SemanticIndexer(store, model="offline")
+        index._model = LocalEmbedding()
+        results = index.search("90001", first, second, "dispatch", limit=2,
+                               archive_dates=[second.isoformat()])
+        assert [r["id"] for r in results] == [p["id"] for p in passages[-2:]]
+
+
+def test_oversized_question_keeps_whole_citations_and_zero_event_day(tmp_path: Path) -> None:
+    day = date(2026, 1, 1)
+
+    class Index:
+        def search(self, *args, **kwargs):
+            return [dict(id=i, archive_date=day.isoformat(), start_seconds=i, end_seconds=i+1,
+                         text="dispatch " * 500 + "end of passage") for i in range(1, 21)]
+
+    class Model(LlamaCppClient):
+        def prompt_tokens(self, text):
+            return len(text.encode())
+
+        def chat_json(self, *, user, system, max_tokens, **kwargs):
+            assert len((user + system).encode()) + max_tokens < 32768
+            assert "0 across 1 analyzed day" in user
+            assert "E1 [" in user and "E20 [" not in user
+            assert user.endswith("end of passage")
+            return {"answer": "A dispatch was recorded [E1]."}
+
+    with AnalysisStore(tmp_path / "db.sqlite3") as store:
+        answer = RangeQuestionAnswerer(store, Model(), Index()).ask(
+            "90001", day, day, "What happened?",
+            coverage={"analyzed_dates": [day.isoformat()], "question_ready_dates": [day.isoformat()]},
+        )
+        assert answer["evidence_ids"] == ["E1"]
+        assert 0 < len(answer["retrieved"]) < 20
+        assert any("sample" in entry for entry in answer["limitations"])
+
 
 def test_managed_llama_cpu_device_disables_every_gpu_layer() -> None:
     assert LlamaServerProcess(device="cpu")._offload_arguments() == [

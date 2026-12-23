@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import requests
 
@@ -26,6 +27,7 @@ LEGACY_LLM_MODELS = {
     "ggml-org/gemma-4-12B-it-GGUF:Q4_K_M": DEFAULT_LLM_MODEL,
 }
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+LOCAL_CONTEXT_SIZE = 32_768
 PROMPT_VERSION = "police-radio-events-v11-preserve-spoken-names"
 # This separate version advances whenever extraction-window boundaries change.
 # Completed day-level results remain reusable, while an interrupted oversized
@@ -830,19 +832,38 @@ def archive_datetime_for_offset(
     return archive_start + timedelta(seconds=seconds - combined_start)
 
 
-def format_archive_time(record: dict[str, Any], seconds: float) -> str:
-    try:
-        metadata = json.loads(record.get("metadata_json") or "{}")
-        timeline = metadata.get("archive_timeline")
-        candidates = sorted(
-            (float(value["combined_start_seconds"]), datetime.fromisoformat(str(value["archive_start"])))
-            for value in (timeline or []) if float(value["combined_start_seconds"]) <= seconds
-        )
-        wall_time = (candidates[-1][1] + timedelta(seconds=seconds - candidates[-1][0])) if candidates else None
-    except (TypeError, ValueError, KeyError):
-        timeline, wall_time = [], None
+_Timelines = dict[tuple[str, str], tuple[tuple[float, datetime], ...]]
+
+
+def _record_time(record: Mapping[str, Any], seconds: float, cache: _Timelines | None = None) -> datetime | None:
+    # Only share within a read snapshot. A manifest can be replaced between
+    # questions; a saved timeline (even an empty one) is authoritative.
+    key = (record.get("metadata_json") or "{}", str(record.get("manifest_path") or ""))
+    timeline = cache.get(key) if cache is not None else None
     if timeline is None:
-        wall_time = archive_datetime_for_offset(record.get("manifest_path"), seconds)
+        try:
+            saved = json.loads(key[0]).get("archive_timeline")
+            if saved is None:
+                timeline = _manifest_timeline(key[1]) if key[1] else ()
+            else:
+                timeline = tuple(sorted(
+                    (float(row["combined_start_seconds"]), datetime.fromisoformat(str(row["archive_start"])))
+                    for row in saved
+                ))
+        except (AttributeError, TypeError, ValueError, KeyError):
+            timeline = ()
+        if cache is not None:
+            cache[key] = timeline
+    for start, clock in reversed(timeline):
+        if start <= seconds:
+            return clock + timedelta(seconds=seconds - start)
+    return None
+
+
+def format_archive_time(
+    record: dict[str, Any], seconds: float, cache: _Timelines | None = None,
+) -> str:
+    wall_time = _record_time(record, seconds, cache)
     if wall_time is not None:
         return wall_time.isoformat(sep=" ", timespec="seconds")
     archive_date = record.get("archive_date")
@@ -1089,7 +1110,7 @@ class LlamaServerProcess:
         self,
         model: str = DEFAULT_LLM_MODEL,
         port: int = 8088,
-        context_size: int = 32_768,
+        context_size: int = LOCAL_CONTEXT_SIZE,
         gpu_layers: int | None = None,
         device: str = "auto",
         log_path: str | Path = "archives/llama-server.log",
@@ -1249,6 +1270,28 @@ class LlamaCppClient:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+
+    def prompt_tokens(self, text: str) -> int:
+        """Use the loaded model's tokenizer; never probe an external endpoint."""
+        fallback = len(text.encode("utf-8"))
+        url = urlsplit(self.base_url)
+        if url.hostname not in {"127.0.0.1", "::1"} or url.path != "/v1":
+            return fallback
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    self.base_url.removesuffix("/v1") + "/tokenize",
+                    json={"content": text, "add_special": False},
+                    timeout=(1, 6), allow_redirects=False,
+                )
+                if response.status_code == 200:
+                    tokens = response.json().get("tokens")
+                    if isinstance(tokens, list) and tokens:
+                        return len(tokens)
+        except (requests.RequestException, ValueError, AttributeError):
+            pass
+        return fallback
 
     @staticmethod
     def _schema_response_failed(response: requests.Response) -> bool:
@@ -2883,24 +2926,48 @@ class SemanticIndexer:
         norm = float(np.linalg.norm(query_array))
         if norm:
             query_array = query_array / norm
-        values = self.store.passage_embeddings(
-            feed_id,
-            start_date,
-            end_date,
-            self.model_name,
-            archive_dates=archive_dates,
-        )
-        scored: list[dict[str, Any]] = []
-        for value in values:
-            vector = np.frombuffer(value.pop("vector"), dtype=np.float32)
-            if vector.size != query_array.size:
-                continue
-            vector_norm = float(np.linalg.norm(vector))
-            score = float(np.dot(query_array, vector / vector_norm)) if vector_norm else 0.0
-            value["semantic_score"] = score
-            scored.append(value)
-        return sorted(scored, key=lambda value: value["semantic_score"], reverse=True)[:limit]
-
+        if limit <= 0 or not query_array.size:
+            return []
+        # Keep vector ranking and text validation on one revision. Only IDs
+        # and scores survive each batch, not every passage and day's metadata.
+        ids: list[int] = []
+        scores = []
+        with self.store.read_snapshot():
+            for batch in self.store.passage_vector_batches(
+                feed_id, start_date, end_date, self.model_name, archive_dates,
+            ):
+                rows = [(i, v) for i, v in batch if len(v) == query_array.nbytes]
+                if not rows:
+                    continue
+                matrix = np.frombuffer(b"".join(v for _, v in rows), dtype=np.float32)
+                matrix = matrix.reshape(len(rows), -1)
+                norms = np.linalg.norm(matrix, axis=1)
+                unit = matrix / np.where(norms == 0, 1, norms)[:, None]
+                scores.append(np.einsum("ij,j->i", unit, query_array))
+                ids.extend(i for i, _ in rows)
+            if not ids:
+                return []
+            values = np.concatenate(scores)
+            order = np.lexsort((ids, -values))
+            scored: list[dict[str, Any]] = []
+            size = min(512, limit + 32)
+            for offset in range(0, len(ids), size):
+                selected = order[offset:offset + size]
+                # Refill on stale text hashes. Recheck scalar scores for the
+                # final ranking, including candidates near a rounding tie.
+                for row in self.store.passage_embeddings(
+                    feed_id, start_date, end_date, self.model_name, archive_dates=archive_dates,
+                    passage_ids=[ids[i] for i in selected],
+                ):
+                    vector = np.frombuffer(row.pop("vector"), dtype=np.float32)
+                    n = float(np.linalg.norm(vector))
+                    row["semantic_score"] = float(np.dot(query_array, vector / n)) if n else 0.0
+                    scored.append(row)
+                scored.sort(key=lambda row: (-row["semantic_score"], row["id"]))
+                del scored[limit:]
+                if len(scored) == limit and scored[-1]["semantic_score"] > values[selected[-1]] + 1e-5:
+                    break
+        return scored
 
 QA_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -2936,6 +3003,8 @@ def _coverage_ranges_text(
 
 def _range_pattern_evidence(
     incidents: Sequence[Mapping[str, Any]],
+    timelines: _Timelines | None = None,
+    analyzed_dates: Sequence[str] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Build deterministic aggregate evidence for whole-range pattern questions."""
 
@@ -2972,10 +3041,8 @@ def _range_pattern_evidence(
         lines.append(f"{evidence_id} {description}{examples}")
 
     incident_values = [dict(value) for value in incidents]
-    analyzed_dates = sorted(
-        {str(value.get("archive_date") or "") for value in incident_values}
-        - {""}
-    )
+    if analyzed_dates is None:
+        analyzed_dates = sorted({str(row["archive_date"]) for row in incident_values})
     add_record(
         "total",
         "current extracted incidents",
@@ -3008,9 +3075,7 @@ def _range_pattern_evidence(
             start_seconds = float(value.get("start_seconds") or 0.0)
         except (TypeError, ValueError):
             start_seconds = 0.0
-        wall_time = archive_datetime_for_offset(
-            value.get("manifest_path"), start_seconds
-        )
+        wall_time = _record_time(value, start_seconds, timelines)
         if wall_time is not None:
             hour = wall_time.hour
             time_basis = "archive time"
@@ -3260,19 +3325,22 @@ class RangeQuestionAnswerer:
             for record in [*evidence, *incidents]:
                 if record.get("archive_date") in pending_dates:
                     record["manifest_path"] = None
-            pattern_lines, pattern_records = _range_pattern_evidence(incidents)
+            timelines: _Timelines = {}
+            pattern_lines, pattern_records = _range_pattern_evidence(
+                incidents, timelines, allowed_incident_dates,
+            )
             evidence_lines = []
             evidence_records = []
             time_references: dict[str, dict[str, str]] = {}
             for index, value in enumerate(evidence, start=1):
                 evidence_id = f"E{index}"
                 archive_time = format_archive_time(
-                    value, float(value["start_seconds"])
+                    value, float(value["start_seconds"]), timelines
                 )
                 evidence_lines.append(
                     f"{evidence_id} "
                     f"[{archive_time} to "
-                    f"{format_archive_time(value, float(value['end_seconds']))}]\n{value['text']}"
+                    f"{format_archive_time(value, float(value['end_seconds']), timelines)}]\n{value['text']}"
                 )
                 evidence_records.append(
                     {
@@ -3294,7 +3362,7 @@ class RangeQuestionAnswerer:
                 incident_id = f"I{int(value['id'])}"
                 time_references[incident_id] = {
                     "archive_time": format_archive_time(
-                        value, float(value["start_seconds"])
+                        value, float(value["start_seconds"]), timelines
                     ),
                     "label": str(value.get("event_type") or "reported event").replace(
                         "_", " "
@@ -3310,7 +3378,7 @@ class RangeQuestionAnswerer:
             )[:100]
             incident_lines = [
                 f"I{value['id']} "
-                f"[{format_archive_time(value, float(value['start_seconds']))}] "
+                f"[{time_references['I' + str(value['id'])]['archive_time']}] "
                 f"{value['event_type']}: {value['summary']}"
                 for value in representative_incidents
             ]
@@ -3318,56 +3386,78 @@ class RangeQuestionAnswerer:
             f"{value['role'].upper()}: {value['content']}"
             for value in conversation
         ]
-        result = self.client.chat_json(
-            system=(
-                "Answer questions about a police-radio archive using only supplied evidence. The evidence "
-                "is noisy ASR and may be inaccurate. Never infer guilt, identity, or an outcome. Cite every "
-                "material claim with E, I, or P identifiers in the answer. P identifiers are deterministic "
-                "aggregate counts over current extracted incidents, not model estimates. If evidence is "
-                "insufficient, say so. Never call these counts population-normalized crime rates or claim a "
-                "trend without comparable coverage across time. Repeated extracted location text may be "
-                "described as a radio-report cluster, not proof that a place is dangerous. "
-                "Every specific event or report described in the answer must state its supplied full archive "
-                "date and time in the same sentence. Use the exact E or I timestamp; when it says clock time "
-                "unavailable, report the date and archive offset as such and never present the offset as a "
-                "wall-clock time. Aggregate summaries must include dated and timed E or I examples for any "
-                "specific events they discuss. "
-                "Preserve explicitly spoken person names when relevant to the question and cited evidence, but "
-                "never infer or normalize an identity. Do not repeat phone numbers, license plates, dates of "
-                "birth, or driver's-license numbers. Earlier chat turns are context "
-                "for resolving follow-up questions, not evidence; cite only the E, I, or P "
-                "records supplied for this turn. Output JSON only."
-            ),
-            user=(
-                f"Feed: {feed_id}\nRange: {start_date} through {end_date}\n"
-                + (
-                    "LOCAL COVERAGE (authoritative):\n"
-                    + str(coverage_value.get("summary") or "")
-                    + "\nQuestion-ready date ranges: "
-                    + question_ready_range_text
-                    + "\nUnavailable date ranges: "
-                    + unavailable_range_text
-                    + "\nNever interpret an unavailable date as a day with no activity.\n\n"
-                    if coverage is not None
-                    else ""
-                )
-                + (
-                    "EARLIER CHAT:\n"
-                    + "\n".join(conversation_lines)
-                    + "\n\n"
-                    if conversation_lines
-                    else ""
-                )
+        system = (
+            "Answer questions about a police-radio archive using only supplied evidence. The evidence "
+            "is noisy ASR and may be inaccurate. Never infer guilt, identity, or an outcome. Cite every "
+            "material claim with E, I, or P identifiers in the answer. P identifiers are deterministic "
+            "aggregate counts over current extracted incidents, not model estimates. If evidence is "
+            "insufficient, say so. Never call these counts population-normalized crime rates or claim a "
+            "trend without comparable coverage across time. Repeated extracted location text may be "
+            "described as a radio-report cluster, not proof that a place is dangerous. "
+            "Every specific event or report described in the answer must state its supplied full archive "
+            "date and time in the same sentence. Use the exact E or I timestamp; when it says clock time "
+            "unavailable, report the date and archive offset as such and never present the offset as a "
+            "wall-clock time. Aggregate summaries must include dated and timed E or I examples for any "
+            "specific events they discuss. "
+            "Preserve explicitly spoken person names when relevant to the question and cited evidence, but "
+            "never infer or normalize an identity. Do not repeat phone numbers, license plates, dates of "
+            "birth, or driver's-license numbers. Earlier chat turns are context "
+            "for resolving follow-up questions, not evidence; cite only the E, I, or P "
+            "records supplied for this turn. Output JSON only."
+        )
+        header = (
+            f"Feed: {feed_id}\nRange: {start_date} through {end_date}\n"
+            + (
+                "LOCAL COVERAGE (authoritative):\n"
+                + str(coverage_value.get("summary") or "")
+                + "\nQuestion-ready date ranges: "
+                + question_ready_range_text
+                + "\nUnavailable date ranges: "
+                + unavailable_range_text
+                + "\nNever interpret an unavailable date as a day with no activity.\n\n"
+                if coverage is not None
+                else ""
+            )
+        )
+        answer_limit = 1_500
+        # Include the conversation, question and aggregate evidence in the
+        # budget. Keep space for chat formatting as well as the actual reply.
+        budget = LOCAL_CONTEXT_SIZE - answer_limit - 1_024
+        limited = False
+        while True:
+            user = (
+                header
+                + ("EARLIER CHAT:\n" + "\n".join(conversation_lines) + "\n\n" if conversation_lines else "")
+                + ("Individual records below are a sample. Range counts cover all analyzed days.\n" if limited else "")
                 + f"CURRENT QUESTION: {question}\n\nSTRUCTURED INCIDENTS:\n"
                 + ("\n".join(incident_lines) or "None")
                 + "\n\nDETERMINISTIC RANGE PATTERNS:\n"
                 + ("\n".join(pattern_lines) or "None")
                 + "\n\nRETRIEVED TRANSCRIPT EVIDENCE:\n"
                 + ("\n\n".join(evidence_lines) or "None")
-            ),
-            schema_name="archive_question_answer",
-            schema=QA_SCHEMA,
-            max_tokens=1_500,
+            )
+            prompt = system + "\n" + user
+            count = len(prompt.encode("utf-8"))
+            if count > budget and isinstance(self.client, LlamaCppClient):
+                count = self.client.prompt_tokens(prompt)
+            if count <= budget:
+                break
+            limited = True
+            if conversation_lines:
+                conversation_lines = conversation_lines[len(conversation_lines) // 2 + 1:]
+                continue
+            # Keep original IDs, entire passages, and the date-diverse ranking.
+            # Never drop coverage or aggregates, or pass a cut-off citation.
+            if not evidence_lines and not incident_lines:
+                raise ValueError("Coverage and question exceed the model context. Shorten the question or range.")
+            scale = min(.85, .95 * budget / count)
+            del evidence_lines[int(len(evidence_lines) * scale):]
+            del incident_lines[int(len(incident_lines) * scale):]
+        evidence_records = evidence_records[:len(evidence_lines)]
+        representative_incidents = representative_incidents[:len(incident_lines)]
+        result = self.client.chat_json(
+            system=system, user=user, schema_name="archive_question_answer",
+            schema=QA_SCHEMA, max_tokens=answer_limit,
         )
         answer = str(result.get("answer") or "").strip()
         valid_ids = {value["evidence_id"] for value in evidence_records}
@@ -3413,6 +3503,11 @@ class RangeQuestionAnswerer:
         ]
         if citation_limitation:
             limitations.insert(0, citation_limitation)
+        if limited:
+            limitations.append(
+                "The question used a sample of individual records to fit the model context. "
+                "Aggregate counts include all analyzed days in the selected range."
+            )
         unavailable_dates = [
             str(value)
             for value in coverage_value.get("unavailable_dates", [])

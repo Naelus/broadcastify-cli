@@ -1764,6 +1764,27 @@ class AnalysisStore:
                 (day_id, model, prompt_version, transcript_sha256),
             )
 
+    def _incident_rows(self, rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+        # All incidents on a day share the same join to feed_days. Resolve
+        # rebased paths once, never across queries or library revisions.
+        paths: dict[int, dict[str, Any]] = {}
+        values = []
+        for row in rows:
+            day_id = row["day_id"]
+            if day_id not in paths:
+                resolved = self._with_local_day_paths(row)
+                paths[day_id] = {
+                    key: resolved[key] for key in ("audio_path", "transcript_path", "manifest_path")
+                    if key in resolved
+                }
+            value = dict(row)
+            value.update(paths[day_id])
+            value["location"] = value.pop("location_text")
+            value["evidence"] = json.loads(value.pop("evidence_json"))
+            value["attributes"] = json.loads(value.pop("attributes_json"))
+            values.append(value)
+        return values
+
     def get_incidents(
         self,
         feed_id: str,
@@ -1806,14 +1827,7 @@ class AnalysisStore:
             """,
             parameters,
         ).fetchall()
-        values = []
-        for row in rows:
-            value = self._with_local_day_paths(row)
-            value["location"] = value.pop("location_text")
-            value["evidence"] = json.loads(value.pop("evidence_json"))
-            value["attributes"] = json.loads(value.pop("attributes_json"))
-            values.append(value)
-        return values
+        return self._incident_rows(rows)
 
     def activity_seen(self, feed_id: str, start_date: date, end_date: date) -> dict[tuple[int, str], str]:
         rows = self.connection.execute(
@@ -1866,14 +1880,7 @@ class AnalysisStore:
             """,
             (day_id, model, prompt_version),
         ).fetchall()
-        values = []
-        for row in rows:
-            value = self._with_local_day_paths(row)
-            value["location"] = value.pop("location_text")
-            value["evidence"] = json.loads(value.pop("evidence_json"))
-            value["attributes"] = json.loads(value.pop("attributes_json"))
-            values.append(value)
-        return values
+        return self._incident_rows(rows)
 
     def get_incidents_for_feeds(
         self,
@@ -1905,14 +1912,7 @@ class AnalysisStore:
             """,
             parameters,
         ).fetchall()
-        values = []
-        for row in rows:
-            value = self._with_local_day_paths(row)
-            value["location"] = value.pop("location_text")
-            value["evidence"] = json.loads(value.pop("evidence_json"))
-            value["attributes"] = json.loads(value.pop("attributes_json"))
-            values.append(value)
-        return values
+        return self._incident_rows(rows)
 
     def save_area_profile(
         self,
@@ -2601,6 +2601,30 @@ class AnalysisStore:
                 current_values,
             )
 
+    def passage_vector_batches(
+        self, feed_id: str, start_date: date, end_date: date, model: str,
+        archive_dates: Sequence[str] | None,
+    ) -> Iterator[list[sqlite3.Row]]:
+        # Drive the covering indexes from the selected days. The default
+        # planner otherwise visits every vector on every feed even for a day.
+        dates = set(archive_dates) if archive_dates is not None else None
+        days = self.connection.execute(
+            """SELECT id,archive_date FROM feed_days
+               WHERE feed_id=? AND archive_date BETWEEN ? AND ? ORDER BY archive_date""",
+            (feed_id, start_date.isoformat(), end_date.isoformat()),
+        )
+        for day in days:
+            if dates is not None and day["archive_date"] not in dates:
+                continue
+            cursor = self.connection.execute(
+                """SELECT p.id,e.vector FROM passages p CROSS JOIN embeddings e
+                   ON e.entity_id=p.id AND e.entity_type='passage' AND e.model=?
+                   WHERE p.day_id=?""",
+                (model, day["id"]),
+            )
+            while batch := cursor.fetchmany(1024):
+                yield batch
+
     def passage_embeddings(
         self,
         feed_id: str,
@@ -2609,14 +2633,17 @@ class AnalysisStore:
         model: str,
         *,
         archive_dates: Sequence[str] | None = None,
+        passage_ids: Sequence[int] | None = None,
     ) -> list[dict[str, Any]]:
         allowed_dates = (
             list(dict.fromkeys(str(value) for value in archive_dates if str(value)))
             if archive_dates is not None
             else None
         )
-        if allowed_dates == []:
+        if allowed_dates == [] or passage_ids == []:
             return []
+        ids_clause = (" AND p.id IN (" + ",".join("?" for _ in passage_ids) + ")"
+                      if passage_ids is not None else "")
         date_clause = (
             " AND d.archive_date IN ("
             + ",".join("?" for _ in allowed_dates)
@@ -2628,11 +2655,11 @@ class AnalysisStore:
             f"""
             SELECT p.*, d.archive_date, d.manifest_path, d.metadata_json, d.transcript_sha256,
                    e.dimensions, e.vector, e.text_sha256
-            FROM embeddings e
-            JOIN passages p ON p.id=e.entity_id AND e.entity_type='passage'
-            JOIN feed_days d ON d.id=p.day_id
+            FROM passages p
+            CROSS JOIN feed_days d ON d.id=p.day_id
+            CROSS JOIN embeddings e ON p.id=e.entity_id AND e.entity_type='passage'
             WHERE e.model=? AND d.feed_id=? AND d.archive_date BETWEEN ? AND ?
-                  {date_clause}
+                  {date_clause} {ids_clause}
             """,
             (
                 model,
@@ -2640,6 +2667,7 @@ class AnalysisStore:
                 start_date.isoformat(),
                 end_date.isoformat(),
                 *(allowed_dates or []),
+                *(passage_ids or []),
             ),
         ).fetchall()
         return [dict(row) for row in rows if row["text_sha256"] == hashlib.sha256(
