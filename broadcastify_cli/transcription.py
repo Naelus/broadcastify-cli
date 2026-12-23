@@ -488,6 +488,7 @@ def _combined_source_signature(audio_path: Path) -> dict[str, Any] | None:
     return {
         "schema": _DIARIZATION_SOURCE_SIGNATURE_SCHEMA,
         "timeline_version": manifest.get("timeline_version"),
+        "audio_layout": manifest.get("audio_layout"),
         "combined_file": audio_path.name,
         "sources": sources,
     }
@@ -504,6 +505,8 @@ def _unchanged_source_prefix_seconds(
     if (
         previous.get("schema") != _DIARIZATION_SOURCE_SIGNATURE_SCHEMA
         or current.get("schema") != _DIARIZATION_SOURCE_SIGNATURE_SCHEMA
+        or previous.get("timeline_version") != current.get("timeline_version")
+        or previous.get("audio_layout") != current.get("audio_layout")
         or previous.get("combined_file") != current.get("combined_file")
         or not isinstance(previous.get("sources"), list)
         or not isinstance(current.get("sources"), list)

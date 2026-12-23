@@ -14,10 +14,20 @@ at every boundary.
 
 ## Continuous combination
 
-The manifest records every source block, archive start, real media duration,
-timeline offset, and feed identity. Encoder overlap is trimmed and actual media
-duration—not nominal wall-clock spacing—controls the continuous timeline across
-feed outages.
+The v3 timeline records how each block was joined. Minute-resolution filenames
+can indicate a gap, but cannot prove how much audio the next block repeats.
+For the supported 22.05 kHz mono MP3 stream, the combiner finds a unique
+non-repetitive anchor, compares the entire overlapping suffix and prefix, and
+checks the frame boundary. If all joins are proven, it copies the original
+encoded stream and reads back every source at its offset before publishing.
+This avoids another lossy encode. Within each verified run, playback and
+citations advance from the first block's reported start by counted samples;
+that initial wall-clock time is still only as precise as the source clock.
+
+Otherwise FFmpeg normalizes a continuous recording. Only proven overlaps
+are shortened. A silent, ambiguous, unsupported or missing boundary retains
+the whole block, even at the cost of possible repetition. A gap does not
+insert synthetic silence. The next independent run uses its own clock.
 
 Refreshing a growing day writes and validates a sibling partial MP3, releases
 native playback handles, atomically replaces the destination, and only then

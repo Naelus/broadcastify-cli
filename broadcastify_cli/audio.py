@@ -8,7 +8,8 @@ import json
 import re
 import math
 import time
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -54,7 +55,7 @@ _EVIDENCE_STOP_WORDS = {
 
 
 _DLL_DIRECTORY_HANDLES: list[object] = []
-MANIFEST_TIMELINE_VERSION = 2
+MANIFEST_TIMELINE_VERSION = 3
 
 
 def _winget_ffmpeg_bin_directories() -> list[Path]:
@@ -231,17 +232,24 @@ def archive_start_from_filename(path: str | Path) -> datetime | None:
 def combined_output_is_current(
     output: Path, manifest_path: Path, source_files: Sequence[Path | os.DirEntry[str]]
 ) -> bool:
-    if not output.is_file() or output.stat().st_size == 0 or not manifest_path.is_file():
+    if not output.is_file() or not manifest_path.is_file():
         return False
     try:
+        audio_stat = output.stat()
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         recorded = [str(value["source_file"]) for value in manifest["sources"]]
+        if not audio_stat.st_size or manifest.get("combined_size", audio_stat.st_size) != audio_stat.st_size:
+            return False
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
         return False
     if recorded != [value.name for value in source_files]:
         return False
-    output_mtime = min(output.stat().st_mtime, manifest_path.stat().st_mtime)
-    return all(value.stat().st_mtime <= output_mtime for value in source_files)
+    output_mtime = min(audio_stat.st_mtime, manifest_path.stat().st_mtime)
+    for row, source in zip(manifest["sources"], source_files):
+        stamp = source.stat()
+        if stamp.st_mtime > output_mtime or row.get("source_size", stamp.st_size) != stamp.st_size:
+            return False
+    return True
 
 
 def _probe_audio_duration(source: Path, ffmpeg: str) -> float:
@@ -281,9 +289,10 @@ def _probe_audio_duration(source: Path, ffmpeg: str) -> float:
     return duration
 
 
-def _source_durations(
+def _legacy_source_durations(
     files: list[Path], source_starts: list[datetime | None], ffmpeg: str
 ) -> tuple[list[float | None], list[float]]:
+    """Only reconstruct metadata for pre-v2 recordings, never cut new audio."""
     trim_durations: list[float | None] = []
     timeline_durations: list[float] = []
     for index, (source, source_start) in enumerate(zip(files, source_starts)):
@@ -305,6 +314,126 @@ def _source_durations(
     return trim_durations, timeline_durations
 
 
+# Headerless MPEG-2 Layer III, 22,050 Hz, mono, 16 kb/s. The provider may
+# end a block partway through a frame. A proven overlap supplies its missing
+# bytes; never drop that partial frame at the end of the current recording.
+_SOURCE_FRAME = rb"\xff\xf3(?:\x20\xc4.{48}|\x22\xc4.{49})"
+_FRAME = re.compile(_SOURCE_FRAME, re.DOTALL)
+_FRAME_BATCH = re.compile(rb"(?:" + _SOURCE_FRAME + rb"){256}", re.DOTALL)
+_FRAME_SECONDS = 576 / 22_050
+_MATCH_WINDOW = 400_000  # 200 seconds, bounded independently of the day size
+_ANCHOR = 16_384
+
+
+@dataclass(frozen=True)
+class _AudioPart:
+    seconds: float
+    method: str
+    keep_bytes: int = 0
+
+
+def _frame_count(data: bytes, end: int, *, allow_partial: bool) -> int:
+    """Count only this exact frame profile. Reject interior tags and broken sync."""
+    pos = count = 0
+    while match := _FRAME_BATCH.match(data, pos, end):
+        pos = match.end()
+        count += 256
+    while match := _FRAME.match(data, pos, end):
+        pos = match.end()
+        count += 1
+    if pos == end:
+        return count
+    if allow_partial and count and end - pos < 53:
+        fragment = data[pos:end][:4]
+        if b"\xff\xf3\x20\xc4".startswith(fragment) or b"\xff\xf3\x22\xc4".startswith(fragment):
+            return count + 1
+    return 0
+
+
+def _read_source_frames(path: Path) -> tuple[bytes, int]:
+    # Do not load arbitrary imports or full-day recordings into memory.
+    if path.stat().st_size > 8 * 1024 * 1024:
+        return b"", 0
+    data = path.read_bytes()
+    if data[13:17] in (b"Info", b"Xing") or data[36:40] == b"VBRI":
+        return b"", 0  # An embedded per-file index isn't part of a continuous stream.
+    count = _frame_count(data, len(data), allow_partial=True)
+    return (data, count) if count else (b"", 0)
+
+
+def _verified_overlap(left: bytes, right: bytes) -> _AudioPart | None:
+    """Find a unique, information-rich anchor, then prove *all* common bytes."""
+    tail = left[-_MATCH_WINDOW:]
+    head = right[:_MATCH_WINDOW]
+    for start in range(0, min(len(head), len(tail)) - _ANCHOR + 1, _ANCHOR):
+        anchor = head[start:start + _ANCHOR]
+        # Encoder silence can repeat dozens of times. Look beyond it, but
+        # never pick a cut just because a stretch of silence lines up.
+        if len(set(anchor)) < 180:
+            continue
+        hit = tail.find(anchor)
+        if hit < start:
+            return None
+        if hit != tail.rfind(anchor) or head.find(anchor) != head.rfind(anchor):
+            continue
+        overlap = len(tail) - hit + start
+        cut = len(left) - overlap
+        if cut <= 0 or overlap >= len(right) or left[cut:] != right[:overlap]:
+            return None
+        frames = _frame_count(left, cut, allow_partial=False)
+        if frames:
+            return _AudioPart(frames * _FRAME_SECONDS, "exact_overlap", cut)
+        return None
+    return None
+
+
+def _require_ffmpeg() -> str:
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise AudioCombineError("FFmpeg was not found on PATH.")
+    return ffmpeg
+
+
+def _plan_audio(files: list[Path], starts: list[datetime | None]) -> list[_AudioPart]:
+    parts = []
+    ffmpeg = None
+    data, frames = _read_source_frames(files[0])
+    for i, path in enumerate(files):
+        following, next_frames = _read_source_frames(files[i + 1]) if i + 1 < len(files) else (b"", 0)
+        part = None
+        if frames and next_frames and starts[i] and starts[i + 1]:
+            # A filename can rule out neighbors (e.g. an outage), but its
+            # minute precision cannot establish a safe edit point.
+            if 0 < (starts[i + 1] - starts[i]).total_seconds() <= 2700:
+                part = _verified_overlap(data, following)
+        if part is None and frames:
+            part = _AudioPart(frames * _FRAME_SECONDS, "source_frames", len(data))
+        if part is None:
+            ffmpeg = ffmpeg or _require_ffmpeg()
+            part = _AudioPart(_probe_audio_duration(path, ffmpeg), "media_probe")
+        parts.append(part)
+        data, frames = following, next_frames
+    return parts
+
+
+def _join_source_stream(files: list[Path], parts: list[_AudioPart], destination: Path) -> None:
+    """Assemble without re-encoding. Every input must be present, byte for byte."""
+    with destination.open("wb") as output:
+        for source, part in zip(files, parts):
+            with source.open("rb") as handle:
+                output.write(handle.read(part.keep_bytes))
+    with destination.open("rb") as result:
+        offset = 0
+        for source, part in zip(files, parts):
+            result.seek(offset)
+            data = source.read_bytes()
+            if result.read(len(data)) != data:
+                raise AudioCombineError("Combined audio failed source verification; retry the job.")
+            offset += part.keep_bytes
+        if result.tell() != offset or result.read(1):
+            raise AudioCombineError("Combined audio length changed during verification.")
+
+
 def _write_manifest(
     manifest_path: Path,
     output: Path,
@@ -312,32 +441,38 @@ def _write_manifest(
     archive_date: date,
     files: list[Path],
     source_starts: list[datetime | None],
-    trim_durations: list[float | None],
-    timeline_durations: list[float],
+    parts: list[_AudioPart],
+    layout: str,
     feed_name: str = "",
 ) -> None:
     combined_offset = 0.0
+    source_start = None
     manifest_sources: list[dict[str, object]] = []
-    for source, source_start, trim_duration, timeline_duration in zip(
-        files, source_starts, trim_durations, timeline_durations
-    ):
+    for i, (source, reported, part) in enumerate(zip(files, source_starts, parts)):
+        if i == 0 or parts[i - 1].method != "exact_overlap":
+            source_start = reported
+        elif source_start is not None:
+            # A proven continuous stream has one clock. Do not jump back to
+            # minute-rounded filename timestamps at every block boundary.
+            source_start += timedelta(seconds=parts[i - 1].seconds)
         manifest_sources.append(
             {
                 "source_file": source.name,
+                "source_size": source.stat().st_size,
                 "archive_start": source_start.isoformat() if source_start else None,
                 "combined_start_seconds": combined_offset,
-                "trimmed_duration_seconds": timeline_duration,
-                "duration_source": (
-                    "archive_interval" if trim_duration is not None else "media_probe"
-                ),
+                "trimmed_duration_seconds": part.seconds,
+                "duration_source": part.method,
             }
         )
-        combined_offset += timeline_duration
+        combined_offset += part.seconds
     payload: dict[str, object] = {
-        "timeline_version": MANIFEST_TIMELINE_VERSION,
+        "timeline_version": 2 if layout == "legacy" else MANIFEST_TIMELINE_VERSION,
+        "audio_layout": layout,
         "feed_id": feed_id,
         "archive_date": archive_date.isoformat(),
         "combined_file": output.name,
+        "combined_size": output.stat().st_size,
         "sources": manifest_sources,
     }
     if normalized_name := str(feed_name or "").strip():
@@ -384,11 +519,12 @@ def _encode_audio(
         for source, duration in zip(files, trims):
             plan.write(_concat_source(source))
             if duration is not None:
-                plan.write(f"outpoint {duration:.3f}\nduration {duration:.3f}\n")
+                # The outpoint is exclusive. Rounding a frame boundary up even
+                # a microsecond includes the following packet a second time.
+                plan.write(f"outpoint {duration - 0.001:.6f}\nduration {duration:.6f}\n")
     try:
         filters = f"atrim=start_sample={skip_samples}," if skip_samples else ""
-        # Raw blocks have independent clocks. Always normalize their audio;
-        # never concatenate provider streams directly for ASR or playback.
+        # Independent or unproven streams need a continuous decoding clock.
         process = subprocess.run(
             [
                 ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -473,6 +609,7 @@ def _append_verified_audio(
         retained = signature["sources"]
         if (signature["combined_file"] != output.name
                 or signature["timeline_version"] != MANIFEST_TIMELINE_VERSION
+                or signature.get("audio_layout") != "normalized"
                 or not 3 <= len(retained) < len(files)
                 or saved["audio_sha256"] != stable_file_sha256(output)):
             return False
@@ -484,7 +621,7 @@ def _append_verified_audio(
         for i, previous in enumerate(retained):
             path, duration = files[i], trims[i]
             if (duration is None or duration < 180 or previous["source_file"] != path.name
-                    or path.stat().st_size < duration * 2_000
+                    or path.stat().st_size + 53 < duration * 2_000
                     or previous["source_sha256"] != stable_file_sha256(path)):
                 return False
             with path.open("rb") as source:
@@ -493,7 +630,7 @@ def _append_verified_audio(
             if i < cut:
                 if previous["trimmed_duration_seconds"] != duration:
                     return False
-                frames += math.ceil(duration * 22_050 / 576)
+                frames += round(duration / _FRAME_SECONDS)
 
         # FFmpeg trims at packet boundaries. At 22050 -> 16000 Hz exactly
         # 441 input frames span 320 output frames. Start the tail on that
@@ -572,7 +709,9 @@ def _combine_mp3_files(
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if not isinstance(manifest, dict):
                 raise ValueError("Combined manifest must be a JSON object.")
-            if int(manifest.get("timeline_version", 0)) >= MANIFEST_TIMELINE_VERSION:
+            # Do not invalidate completed days or relabel their old audio.
+            # A new or repaired source set will get the new timeline.
+            if int(manifest.get("timeline_version", 0)) >= 2:
                 normalized_name = str(feed_name or "").strip()
                 if normalized_name and str(manifest.get("feed_name") or "") != normalized_name:
                     manifest["feed_name"] = normalized_name
@@ -581,29 +720,25 @@ def _combine_mp3_files(
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             pass
 
-    ffmpeg = find_ffmpeg()
-    if not ffmpeg:
-        raise AudioCombineError("FFmpeg was not found on PATH.")
-    trim_durations, timeline_durations = _source_durations(
-        files, source_starts, ffmpeg
-    )
     if current:
         # Older manifests omitted the real duration of the last block and of
         # blocks followed by a feed outage. Repair only the metadata; the
         # continuously re-encoded MP3 itself is already correct.
-        _write_manifest(
-            manifest_path,
-            output,
-            feed_id,
-            archive_date,
-            files,
-            source_starts,
-            trim_durations,
-            timeline_durations,
-            feed_name,
-        )
+        trims, durations = _legacy_source_durations(files, source_starts, _require_ffmpeg())
+        parts = [_AudioPart(seconds, "archive_interval" if trim is not None else "media_probe")
+                 for trim, seconds in zip(trims, durations)]
+        _write_manifest(manifest_path, output, feed_id, archive_date, files,
+                        source_starts, parts, "legacy", feed_name)
         return output
 
+    def source_stamps():
+        return [(s.st_ino, s.st_size, s.st_mtime_ns) for s in (path.stat() for path in files)]
+
+    stamps = source_stamps()
+    parts = _plan_audio(files, source_starts)
+    direct = parts[-1].method == "source_frames" and all(
+        part.method == "exact_overlap" for part in parts[:-1]
+    )
     partial_output: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -619,9 +754,18 @@ def _combine_mp3_files(
         ) as temporary_output:
             partial_output = Path(temporary_output.name)
 
-        if not _append_verified_audio(ffmpeg, files, trim_durations, output, partial_output):
-            _encode_audio(ffmpeg, files, trim_durations, partial_output)
+        if direct:
+            _join_source_stream(files, parts, partial_output)
+        else:
+            # Unknown boundaries keep the complete block, including possible
+            # repeats. A filename interval must never erase an utterance.
+            ffmpeg = _require_ffmpeg()
+            trims = [part.seconds if part.keep_bytes else None for part in parts]
+            if not _append_verified_audio(ffmpeg, files, trims, output, partial_output):
+                _encode_audio(ffmpeg, files, trims, partial_output)
 
+        if source_stamps() != stamps:
+            raise AudioCombineError("Source audio changed while combining; retry the job.")
         _publish_combined_audio(partial_output, output)
 
         _write_manifest(
@@ -631,8 +775,8 @@ def _combine_mp3_files(
             archive_date,
             files,
             source_starts,
-            trim_durations,
-            timeline_durations,
+            parts,
+            "source_stream" if direct else "normalized",
             feed_name,
         )
 

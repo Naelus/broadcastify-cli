@@ -142,12 +142,19 @@ checks. Even an empty, authenticated listing counts while fresh. Missing,
 changed-size, or ambiguous blocks still require acquisition. A pending speaker
 job is a processing wait, not evidence that an account exhausted its quota.
 
-For growing recordings the combiner can reuse an already-transcribed MP3.
-It verifies the prior recording and raw hashes, re-encodes the old last block
-with the new tail, aligns the sample clocks, and joins only inside a matching
-packet run. It checks every output media packet before atomic publication.
-A repair, gap, incompatible format, or uncertain seam uses a normal rebuild.
-The original blocks remain the recovery source.
+New or changed source sets use the [content-based combiner](../features/audio-processing.md).
+An unchanged v2 recording stays on its original timeline: installing an update
+does not rewrite historical audio or queue a library-wide transcription pass.
+An existing v2 recording is not evidence that an earlier clock-based cut was
+correct. Retain the original blocks for any later repair.
+
+The direct path verifies every source against the assembled MP3. For normalized
+recordings a growing day can reuse a verified previously encoded prefix: the
+worker checks source and recording hashes, aligns the tail and verifies the
+output packets. If this cannot be proved it normalizes from the original blocks.
+Word and speaker checkpoints cannot cross timeline versions or switch between
+original and normalized audio. Unchanged inputs within the same layout can
+resume from a verified prefix.
 
 Analysis promotes matching evidence windows across revisions. Only an
 interruption of the **same revision** triggers preemptive subdivision on

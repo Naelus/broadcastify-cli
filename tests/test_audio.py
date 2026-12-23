@@ -22,6 +22,53 @@ from broadcastify_cli.audio import (
 )
 
 
+def test_overlaps_restore_the_original_stream_despite_rounded_clocks(tmp_path: Path) -> None:
+    from broadcastify_cli.analysis import archive_datetime_for_offset
+    from broadcastify_cli.transcription import (
+        _combined_source_signature, _unchanged_source_prefix_seconds,
+    )
+
+    # Split one recording like the provider: starts on packet boundaries,
+    # stops mid-frame. The first clock interval would cut speech; the second
+    # would repeat it. The independent reference is the *unsplit* stream.
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg
+    original = subprocess.check_output([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+        "anoisesrc=sample_rate=22050:duration=200:seed=27",
+        "-ac", "1", "-c:a", "libmp3lame", "-b:a", "16k",
+        "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "pipe:1",
+    ])
+    # Frame starts near 67s and 116s. The encoder alternates padding.
+    pos = 0
+    boundaries = [pos]
+    while pos < len(original):
+        pos += 52 + ((original[pos + 2] >> 1) & 1)
+        boundaries.append(pos)
+    assert pos == len(original)
+    a, b = boundaries[2560], boundaries[4440]
+    sources = [tmp_path / f"20260712000{i}-{i + 1}-90001.mp3" for i in range(3)]
+    for path, data in zip(sources, (original[:a + 24005], original[a:b + 38803], original[b:])):
+        path.write_bytes(data)
+    day = date(2026, 7, 12)
+    out = combine_mp3_files(tmp_path, "90001", day, source_files=sources[:2])
+    assert out.read_bytes() == original[:b + 38803]
+    before = _combined_source_signature(out)
+    combine_mp3_files(tmp_path, "90001", day, source_files=sources)
+    assert out.read_bytes() == original
+    assert _unchanged_source_prefix_seconds(before, _combined_source_signature(out)) == pytest.approx(
+        4440 * 576 / 22050
+    )
+    manifest = out.with_suffix(".manifest.json")
+    assert archive_datetime_for_offset(manifest, 128).strftime("%H:%M:%S") == "00:02:08"
+
+    # An unrelated replacement cannot reuse the old stream or its word times.
+    sources[1].write_bytes(original[boundaries[4900]:boundaries[6600]])
+    combine_mp3_files(tmp_path, "90001", day, source_files=sources)
+    assert _unchanged_source_prefix_seconds(before, _combined_source_signature(out)) == 0
+    assert out.read_bytes() != original
+
+
 def test_current_day_append_decodes_like_a_fresh_build_and_rejects_repairs(tmp_path: Path) -> None:
     from broadcastify_cli.audio import _append_verified_audio
     from broadcastify_cli.transcription import _combined_source_signature, stable_file_sha256
@@ -29,8 +76,8 @@ def test_current_day_append_decodes_like_a_fresh_build_and_rejects_repairs(tmp_p
     ffmpeg = find_ffmpeg()
     assert ffmpeg
     sources = [tmp_path / f"2026071200{3 * i:02d}-{i + 1}-90001.mp3" for i in range(4)]
-    # Raw 22.05 kHz provider blocks overlap. The old last block must be
-    # shortened, and the new tail must preserve every sample across the seam.
+    # Identical blocks don't establish a unique overlap. Preserve each one,
+    # even though the minute clocks would otherwise cut off the last second.
     subprocess.run([
         ffmpeg, "-v", "error", "-f", "lavfi", "-i",
         "anoisesrc=sample_rate=22050:duration=181:seed=94,"
@@ -49,7 +96,9 @@ def test_current_day_append_decodes_like_a_fresh_build_and_rejects_repairs(tmp_p
         "audio_sha256": stable_file_sha256(old),
     }), encoding="utf-8")
     joined = tmp_path / "joined.mp3"
-    trims = [180.0, 180.0, 180.0, None]
+    previous = json.loads(old.with_suffix(".manifest.json").read_bytes())["sources"]
+    assert all(row["trimmed_duration_seconds"] >= 181 for row in previous)
+    trims = [row["trimmed_duration_seconds"] for row in previous] + [None]
     assert _append_verified_audio(ffmpeg, sources, trims, old, joined)
     fresh = tmp_path / "fresh"
     fresh.mkdir()
@@ -268,7 +317,9 @@ def test_combiner_manifest_counts_media_duration_across_feed_gaps(
         return SimpleNamespace(returncode=0, stderr="")
 
     probed = {
+        sources[0].name: 1_800.0,
         sources[1].name: 1_797.5,
+        sources[2].name: 1_800.0,
         sources[3].name: 1_801.25,
     }
     monkeypatch.setattr("broadcastify_cli.audio.find_ffmpeg", lambda: "ffmpeg")
@@ -284,7 +335,6 @@ def test_combiner_manifest_counts_media_duration_across_feed_gaps(
     manifest_path = output.with_suffix(".manifest.json")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    assert manifest["timeline_version"] == 2
     assert [value["combined_start_seconds"] for value in manifest["sources"]] == [
         0.0,
         1_800.0,
