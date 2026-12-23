@@ -49,15 +49,25 @@ def test_only_current_scratch_is_released_on_success_and_failure(tmp_path: Path)
             $file = New-Item -ItemType File -Path (Join-Path $app.FullName "payload")
             Copy-Item -LiteralPath $file.FullName -Destination .\setup.exe
         }
+        $release = [Threading.CancellationTokenSource]::new()
         try {
             & .\scripts\with_scratch.ps1 benchmark {
                 param($work)
                 New-Item -ItemType File -Path (Join-Path $work "model.gguf")
+                # The GPU process can release its DLL just after the probe exits.
+                $dll = New-Item -ItemType File -Path (Join-Path $work "cuda.dll")
+                $handle = [IO.File]::Open($dll.FullName, "Open", "Read", "None")
+                $close = [Delegate]::CreateDelegate([Action], $handle, "Dispose")
+                $registration = $release.Token.Register($close)
+                $release.CancelAfter(100)
                 throw "interrupted probe"
             }
             throw "lost the original error"
         } catch {
             if ($_.Exception.Message -ne "interrupted probe") { throw }
+        } finally {
+            $release.Cancel()
+            $release.Dispose()
         }
     """)
     assert (tmp_path / "setup.exe").is_file()

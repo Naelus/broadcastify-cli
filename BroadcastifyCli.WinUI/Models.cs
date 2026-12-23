@@ -709,6 +709,9 @@ internal sealed record JobRunResult
 
     [JsonPropertyName("pending_processing_days")]
     public List<string> PendingProcessingDays { get; init; } = [];
+
+    [JsonPropertyName("waiting_for_speakers")]
+    public bool WaitingForSpeakers { get; init; }
 }
 
 internal sealed record FeedSchedule

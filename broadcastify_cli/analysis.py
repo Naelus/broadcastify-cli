@@ -924,6 +924,7 @@ def find_cached_huggingface_gguf(
     )
     repository_directory = "models--" + repository.replace("/", "--")
     expected_suffix = f"-{selector}.gguf".lower()
+    first_shard = re.compile(r"(.+-" + re.escape(selector) + r")-00001-of-(\d{5})\.gguf", re.I)
 
     for root in roots:
         model_root = root / repository_directory
@@ -964,6 +965,21 @@ def find_cached_huggingface_gguf(
                     continue
                 if name.endswith(expected_suffix) and candidate.is_file():
                     return candidate
+                match = first_shard.fullmatch(candidate.name)
+                if not match:
+                    continue
+                # llama.cpp opens the remaining parts by sibling name. Never
+                # mix revisions or treat an interrupted download as a hit.
+                stem, count = match.groups()
+                if not 1 <= int(count) <= len(candidates):
+                    continue
+                parts = (snapshot / f"{stem}-{i:05d}-of-{count}.gguf"
+                         for i in range(1, int(count) + 1))
+                try:
+                    if all(p.is_file() and p.stat().st_size > 0 for p in parts):
+                        return candidate
+                except OSError:
+                    continue
     return None
 
 
@@ -993,7 +1009,8 @@ def resolve_local_llama_model(
     value = normalize_local_model_reference(model, cache_roots=cache_roots)
     explicit_path = Path(value).expanduser()
     if explicit_path.suffix.lower() == ".gguf" and explicit_path.is_file():
-        return explicit_path.resolve(), value
+        # Preserve Hub snapshot symlinks: blob hashes lose the shard names.
+        return explicit_path.absolute(), value
     return (
         find_cached_huggingface_gguf(value, cache_roots=cache_roots),
         value,
@@ -1589,10 +1606,20 @@ class IncidentAnalyzer:
         split_depth: int = 0,
         prefer_split: bool = False,
     ) -> list[dict[str, Any]]:
-        if prefer_split and len(window.segments) >= 2:
+        # A dense 492-line Qwen4 window exhausted the 4,096-token budget;
+        # both 246-line halves finished. Use those same recovery boundaries
+        # up front, keeping the original prompt and parent checkpoint.
+        dense_qwen = (
+            len(window.segments) > 256
+            and isinstance(self.client, LlamaCppClient)
+            and re.search(r"\bqwen4-35b-a3b\b", self.client.model, re.I) is not None
+        )
+        if (prefer_split or dense_qwen) and len(window.segments) >= 2:
             self.progress(
                 "Resuming the first unfinished analysis window as two "
                 "deterministic retained-evidence windows."
+                if prefer_split else
+                "Splitting dense Qwen4 evidence before generation to avoid output truncation."
             )
             extracted: list[dict[str, Any]] = []
             for child in self._subdivide_window(window):

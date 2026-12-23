@@ -18,6 +18,20 @@ budget, carries a small segment overlap across artificial boundaries, and is
 checkpointed independently. A failed model request therefore resumes from the
 first incomplete chunk without repeating acquisition, ASR, or diarization.
 
+With local Qwen4-35B-A3B, a dense transcript can fit the input context
+but generate more incident JSON than the output budget allows. Windows
+with more than 256 segments therefore start with the same deterministic
+halves used for truncation recovery. All segments keep their original
+IDs. The parent checkpoint is saved only after both halves succeed.
+Ordinary truncation recovery still applies to the smaller windows.
+This does not change the default model, daily briefs or Ask.
+
+The local model selector also recognizes numbered GGUF files such as
+`-00001-of-00003.gguf` in the Hugging Face cache. All parts must be
+present and nonempty in one snapshot. The server receives the first
+part by its snapshot name so it can find the others beside it. This
+checks availability, not model integrity or runtime compatibility.
+
 Embeddings retrieve likely passages; they do not replace the generative model.
 The model never becomes the evidence store.
 

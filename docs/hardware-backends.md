@@ -10,6 +10,60 @@ Readiness uses three deliberately different terms:
 
 Refreshing hardware does not download a model or execution provider and never promotes detection to verification. Diagnostics expose the first concrete recovery action rather than one generic setup sentence: configure a runtime/helper/dependency, prepare a managed model, configure speaker labels or analysis, or run a focused execution diagnostic. Model preparation is not offered while its selected runtime is absent. **Verify profile** may download a missing managed model after the user starts it, releases each model before loading the next stage, stops at the first actionable failure with the same structured recovery action, and never consumes Broadcastify archive quota.
 
+## Local speech processing checks (0.4.111)
+
+An RTX 3090 replay compared the 0.4.110 code with the same Turbo FP16
+model, beam 5, word timing, and Community-1 in 0.4.111. Each trial used a
+fresh copy of the same retained half-hour input. The interval starts at
+combine and ends at saved transcript; it excludes download, model loading,
+network handoff, and incident analysis.
+
+| Input | 0.4.110 | Reuse speaker frames only | With overlapping Whisper preparation | GPU energy, before → after |
+|---|---:|---:|---:|---:|
+| Busy | 31.44 s | 17.50 s | 15.25 s | 2.64 → 1.26 Wh |
+| Quiet | 26.08 s | 7.37 s | 4.92 s | 2.31 → 0.39 Wh |
+
+The stored words (1,395 and 51), word times, speaker assignments, turns
+(546 and 74), grouped segments, and quality results matched exactly.
+This establishes parity on the samples, not an accuracy score. Energy is
+the device counter delta, not whole-machine consumption. With unbounded
+variable batches the speaker convolution could instead reserve over 8 GiB
+of workspace and run slower than the baseline. Recheck peak memory as well
+as output and elapsed time before increasing the CUDA frame batch.
+
+### Local incident extraction
+
+Seven retained transcript windows were replayed on the same RTX 3090
+through the application's schema, evidence checks and retry logic. Times
+exclude server startup and a separate synthetic exercise. The comparison
+used llama.cpp b13435, a 32,768-token context, no reasoning, and the same
+4,096-token output cap. The Qwen4 tests used automatic placement with
+a 3,200 MiB fit target and six CPU threads. The installed b9982 Gemma
+runtime took 86.41 s and 8.25 GPU Wh on those windows.
+
+| Model / strategy | Elapsed | GPU energy | Incidents passing evidence checks |
+|---|---:|---:|---:|
+| Gemma 4 12B Q4_0 | 77.98 s | 7.45 Wh | 14 |
+| Qwen4 35B A3B Q4_K_M, retry on truncation | 181.55 s | 17.21 Wh | 54 |
+| Same Qwen4, split dense input before generation | 130.05 s | 12.31 Wh | 54 |
+| Same split, plus Q4_0 MTP draft (up to 3 tokens) | 132.62 s | 11.83 Wh | 53 |
+
+Qwen4 decoded faster but wrote much more JSON. One 492-segment input
+used the full output budget without finishing. Starting with the same
+two 246-segment recovery windows avoided the discarded attempt. A direct
+replay of the recovery halves produced the same 26 accepted records,
+including all 82 category/source-line pairs.
+
+Drafting raised decode speed from about 97 to 151 tokens/s on the dense
+case. But another window grew from 2,185 to 6,211 generated tokens,
+including a discarded full-budget attempt. Across all seven windows only
+123 of 174 original category/source-line pairs were retained. Shorter
+instructions and lower-precision KV cache settings also did not reliably
+preserve results or prevent truncation. The counts measure
+accepted records, **not** incident accuracy or completeness. On a separate
+eight-event synthetic example both models matched six event categories
+with their correct source lines. Keep Gemma as the default.
+
 ## Incremental processing checks (0.4.107)
 
 - Two retained 30-minute recordings, one quiet and one busy, were replayed

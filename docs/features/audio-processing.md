@@ -5,7 +5,7 @@
 For each feed-day the application performs:
 
 ```text
-source archive blocks → continuous combined audio → transcription → diarization
+source archive blocks → continuous combined audio → speech and speaker analysis → timed transcript
 ```
 
 Combination must occur before ASR and speaker labeling. Diarizing each
@@ -42,6 +42,13 @@ whisper.cpp Vulkan/Metal, OpenVINO, and ONNX/Windows ML deployment paths.
 Sparse scanner audio is decoded in bounded speech-aware regions, with cache
 quality gates that reject collapsed repeated output.
 
+For local CUDA Community-1 and batched CUDA Whisper, recordings or refresh
+tails with a verified source timeline of up to three hours can prepare Whisper's
+audio, speech regions and features on the CPU during speaker labeling.
+Whisper's GPU decoder starts only after the speaker workspace is released.
+Longer or unbounded inputs keep the sequential path. A verified NAS result
+skips local speaker inference altogether.
+
 The optional Qwen3-ASR 0.6B INT8 profile is fast on CPU but has no token-level
 timestamps in the tested sherpa export. It inherits Community-1 turns or Silero
 speech-region bounds and never fabricates word timing. It remains a preview
@@ -55,6 +62,18 @@ See [the model decision](../decisions/model-stack.md) and
 Community-1 is the accuracy default. It accepts a memory-mapped waveform decoded
 by FFmpeg, avoiding the optional TorchCodec file-loader compatibility path.
 Existing transcripts can gain or improve labels without repeating ASR.
+
+On the tested Community-1 runtime, Windows and the NAS reuse the frame
+features of identical adjacent audio crops. Empty masks retain the model's
+empty result; each active speaker keeps its own mask and pooling step.
+CUDA limits the frame pass to seven distinct crops at once to avoid a
+large convolution workspace. Other model architectures and unverified
+runtime versions use the upstream embedding implementation.
+
+When all downloads are in and the NAS is still labeling, the schedule
+becomes eligible for a recheck after one minute. This does not change the
+two-hour growing-day batch interval, provider cooldowns or the local
+overflow path.
 
 The portable sherpa-onnx preview uses checksum-pinned public segmentation and
 embedding graphs. Long recordings are processed in 15-minute chunks with

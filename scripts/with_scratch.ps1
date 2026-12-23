@@ -67,7 +67,25 @@ finally {
                         $child.Name -match '\.(bak|enc|sqlite3?|db)(-(shm|wal|journal))?$') {
                         throw "Found possible library, credential or recovery material."
                     }
-                    if ($child -is [IO.FileInfo]) {
+                    if ($child -is [IO.FileInfo] -and $child.Extension -in ".dll", ".exe") {
+                        # A just-exited CUDA process can leave an image mapped
+                        # briefly. An exclusive *read* may succeed even though
+                        # Windows still denies deletion. Check without writing
+                        # and leave the whole job for review if it stays busy.
+                        for ($attempt = 0; ; $attempt++) {
+                            try {
+                                [IO.File]::Open($child.FullName, "Open", "ReadWrite", "None").Dispose()
+                                break
+                            }
+                            catch {
+                                $reason = $_.Exception.GetBaseException()
+                                if ($attempt -ge 3 -or ($reason -isnot [IO.IOException] -and
+                                    $reason -isnot [UnauthorizedAccessException])) { throw }
+                                Start-Sleep -Milliseconds (100 * ($attempt + 1))
+                            }
+                        }
+                    }
+                    elseif ($child -is [IO.FileInfo]) {
                         [IO.File]::Open($child.FullName, "Open", "Read", "None").Dispose()
                     }
                 }

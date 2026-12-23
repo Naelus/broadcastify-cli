@@ -14,6 +14,7 @@ import time
 import warnings
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from itertools import accumulate
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -29,7 +30,7 @@ from .asr import (
 )
 from .accelerators import find_whisper_cpp, whisper_cpp_backends
 from .audio import configure_ffmpeg_runtime, find_ffmpeg
-from .nas_speech import PreparedSpeakers
+from .nas_speech import PreparedSpeakers, optimize_community_embeddings
 from .portable_diarization import (
     COMMUNITY_DIARIZATION_ENGINE,
     COMMUNITY_DIARIZATION_QUALITY,
@@ -990,6 +991,7 @@ class LocalTranscriber:
             else torch.device("cpu")
         )
         pipeline.to(target)
+        optimize_community_embeddings(pipeline)
         self._diarization_pipeline = pipeline
 
     def transcribe_files(
@@ -1096,6 +1098,20 @@ class LocalTranscriber:
             ], check=True, capture_output=True)
             return self._recognize(audio_path, tail, progress, signature, prefix, stamp, prepared)
 
+    def _prepare_whisper(self, audio: Any):
+        assert self._asr is not None
+        return self._asr.transcribe(
+            audio,
+            beam_size=5,
+            condition_on_previous_text=False,
+            language="en",
+            word_timestamps=True,
+            vad_filter=True,
+            no_speech_threshold=0.6,
+            initial_prompt="Police, fire, EMS, and public safety radio traffic.",
+            **({"batch_size": self.batch_size} if self._batched else {}),
+        )
+
     def _recognize(
         self, audio_path: Path, inference_path: Path, progress: Callable[[str], None] | None,
         signature: dict[str, Any] | None, prefix: _SpeechPrefix | None, stamp: os.stat_result,
@@ -1106,6 +1122,18 @@ class LocalTranscriber:
         txt_path = json_path.with_suffix(".txt")
         if self.diarize and progress:
             progress(f"Preparing diarization for {audio_path.name}")
+        if samples is not None:
+            seconds = len(samples) / 16_000
+        elif signature:
+            last = signature["sources"][-1]
+            seconds = last["combined_start_seconds"] + last["trimmed_duration_seconds"]
+            if prefix:
+                seconds -= prefix.offset
+        else:
+            # ETA may fall back to an older transcript. Never use that
+            # estimate to admit a recording to the overlapping memory path.
+            seconds = audio_seconds(inference_path)
+        whisper = None
         if prepared:
             turns = prepared.turns
             self._diarization_details = {"execution": "nas-cpu", "elapsed_seconds": prepared.elapsed}
@@ -1113,7 +1141,18 @@ class LocalTranscriber:
                 progress("Verified NAS speaker turns; running transcription on Windows.")
         else:
             self._diarization_details = {}
-            turns = self._diarize(inference_path, progress=progress) if self.diarize else []
+            if (self.diarize and self.diarization_device == "cuda"
+                    and self._batched and self.device == "cuda"
+                    and signature and samples is None and 0 < seconds <= 3 * 3600):
+                # Batched faster-whisper with a fixed language eagerly decodes,
+                # detects speech and prepares features on CPU. Do that alongside
+                # local speaker inference for bounded refreshes. Only consume
+                # its lazy GPU iterator after speaker workspace is released.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    whisper = pool.submit(self._prepare_whisper, str(inference_path))
+                    turns = self._diarize(inference_path, progress=progress)
+            else:
+                turns = self._diarize(inference_path, progress=progress) if self.diarize else []
         torch = getattr(self, "_torch", None)
         if self.diarize and self.diarization_device == "cuda" and torch is not None:
             # Speaker inference uses PyTorch, while CUDA Whisper uses its own
@@ -1121,7 +1160,6 @@ class LocalTranscriber:
             # for that VRAM; live model tensors remain allocated.
             torch.cuda.empty_cache()
         speakers = _SpeakerIndex(turns)
-        seconds = len(samples) / 16_000 if samples is not None else audio_seconds(inference_path)
         with measure("transcribe", seconds, audio_path.parent.name) as timing:
             words: list[TranscriptWord] = []
             fallback_segments: list[TranscriptSegment] = []
@@ -1190,21 +1228,12 @@ class LocalTranscriber:
             else:
                 if progress:
                     progress(f"Running Whisper {self.model_name} on {audio_path.name}")
-                transcribe_args: dict[str, object] = {
-                    "beam_size": 5,
-                    "condition_on_previous_text": False,
-                    "language": "en",
-                    "word_timestamps": True,
-                    "vad_filter": True,
-                    "no_speech_threshold": 0.6,
-                    "initial_prompt": "Police, fire, EMS, and public safety radio traffic.",
-                }
-                if self._batched:
-                    transcribe_args["batch_size"] = self.batch_size
-                assert self._asr is not None
-                raw_segments, info = self._asr.transcribe(
-                    samples if samples is not None else str(inference_path), **transcribe_args
-                )
+                if whisper is None:
+                    raw_segments, info = self._prepare_whisper(
+                        samples if samples is not None else str(inference_path)
+                    )
+                else:
+                    raw_segments, info = whisper.result()
                 language = getattr(info, "language", "en")
                 language_probability = getattr(info, "language_probability", None)
                 duration = getattr(info, "duration", None)

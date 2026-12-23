@@ -612,6 +612,7 @@ class JobRunner:
         day_results: list[dict[str, Any]] = []
         pending_processing_days: list[str] = []
         batched_processing_days: set[str] = set()
+        waiting_for_speakers = False
         processing_roles = {
             "leader": 0,
             "completed": 0,
@@ -817,6 +818,7 @@ class JobRunner:
                             combined, cache_checker, primary_url, self.lan_sync.sync_key,
                         )
                         if prepared == "pending":
+                            waiting_for_speakers = True
                             pending_processing_days.append(day_label)
                             batched_processing_days.add(day_label)
                             processing_roles["deferred"] += 1
@@ -1007,6 +1009,7 @@ class JobRunner:
             "download_limited": download_limited,
             "missing_days": missing_days,
             "pending_processing_days": pending_processing_days,
+            "waiting_for_speakers": waiting_for_speakers,
             "lan_sync": {
                 "enabled": lan_enabled,
                 "blocks_copied": sum(

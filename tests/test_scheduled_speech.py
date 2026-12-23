@@ -37,20 +37,35 @@ def recording(day: Path, blocks: int) -> Path:
 
 def test_growing_recording_keeps_evidence_and_labels_only_the_changed_tail(tmp_path: Path) -> None:
     calls = []
-    transcriber = LocalTranscriber(asr_engine="faster-whisper", diarize=True, load_models=False)
+    transcriber = LocalTranscriber(
+        asr_engine="faster-whisper", device="cuda", diarization_device="cuda",
+        diarize=True, load_models=False,
+    )
+    transcriber._batched = True
+    prepared = threading.Event()
 
     def labels(path, **kwargs):
+        assert prepared.wait(timeout=2), "Whisper preparation did not overlap speaker work"
+        prepared.clear()
         with path.open("rb") as clip:
             seconds = nas_speech._duration(clip.read(26))
         calls.append(seconds)
         return [SpeakerTurn(seconds - 32, seconds - 27, "SPEAKER_01")]
 
     def recognize(path, **kwargs):
-        seconds = calls[-1]
-        words = [SimpleNamespace(word=f" message{len(calls)}", start=seconds-30, end=seconds-28)]
-        if len(calls) == 2:
-            words.insert(0, SimpleNamespace(word=" message1", start=15, end=17))
-        return [SimpleNamespace(text="radio", words=words)], SimpleNamespace(duration=seconds)
+        with Path(path).open("rb") as clip:
+            seconds = nas_speech._duration(clip.read(26))
+        prepared.set()
+
+        def segments():
+            # GPU decoding must wait for speaker labels, including on the tail.
+            assert not prepared.is_set() and calls[-1] == seconds
+            words = [SimpleNamespace(word=f" message{len(calls)}", start=seconds-30, end=seconds-28)]
+            if len(calls) == 2:
+                words.insert(0, SimpleNamespace(word=" message1", start=15, end=17))
+            yield SimpleNamespace(text="radio", words=words)
+
+        return segments(), SimpleNamespace(duration=seconds)
 
     transcriber._diarize = labels
     transcriber._asr = SimpleNamespace(transcribe=recognize)

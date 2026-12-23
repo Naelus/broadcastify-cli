@@ -250,7 +250,7 @@ def submit(root: Path, digest: str, stream: BinaryIO, length: int) -> dict[str, 
 
 
 class _ActiveSpeakerEmbedding:
-    """CPU WeSpeaker TSTP: a zero-weight row always pools to zero statistics.
+    """WeSpeaker TSTP: a zero-weight row always pools to zero statistics.
 
     Preserve the network's actual post-pooling bias for those rows. Every
     nonempty mask (even one frame) still goes through the original model.
@@ -274,16 +274,26 @@ class _ActiveSpeakerEmbedding:
             if not torch.equal(waveforms[i - 1], waveforms[i]):
                 keep.append(i)
             expand.append(len(keep) - 1)
-        if len(keep) == len(waveforms):
+        device = self.embedding.device
+        # With 10 s crops the CUDA layer-3 convolution can request >8 GiB
+        # of temporary storage at 8–28 rows. Bound just the frame pass;
+        # speaker-specific pooling still sees the full original batch.
+        split = device.type == "cuda" and len(keep) > 7
+        if not split and len(keep) == len(waveforms):
             return self.embedding(waveforms, masks=masks)
         with torch.inference_mode():
             model = self.embedding.model_
-            frames = model.forward_frames(waveforms[keep])
-            return model.forward_embedding(frames[expand], weights=masks).numpy()
+            crops = waveforms[keep].to(device)
+            if split:
+                frames = torch.cat([model.forward_frames(part) for part in crops.split(7)])
+            else:
+                frames = model.forward_frames(crops)
+            return model.forward_embedding(frames[expand], weights=masks.to(device)).cpu().numpy()
 
     def __call__(self, waveforms, masks=None):
         import numpy as np
-        if masks is None or masks.ndim != 2 or masks.device.type != "cpu":
+        if (masks is None or masks.ndim != 2 or masks.device.type != "cpu"
+                or waveforms.device.type != "cpu" or not len(waveforms)):
             return self.embedding(waveforms, masks=masks)
         active = masks.ne(0).any(dim=1)
         rows = active.numpy()
@@ -298,21 +308,32 @@ class _ActiveSpeakerEmbedding:
         return output
 
 
-def _optimize_cpu(pipeline) -> None:
-    from importlib.metadata import version
+def optimize_community_embeddings(pipeline) -> None:
+    """Share frame work on the desktop and NAS, only for the verified model."""
+    from importlib.metadata import PackageNotFoundError, version
+
     embedding = getattr(pipeline, "_embedding", None)
+    if isinstance(embedding, _ActiveSpeakerEmbedding):
+        return
     model = getattr(embedding, "model_", None)
     pool = getattr(getattr(model, "resnet", None), "pool", None)
-    if (version("pyannote.audio") == "4.0.7" and type(model).__name__ == "WeSpeakerResNet34"
+    try:
+        if version("pyannote.audio") != "4.0.7":
+            return
+    except PackageNotFoundError:
+        return
+    device = getattr(getattr(embedding, "device", None), "type", None)
+    if (type(model).__name__ == "WeSpeakerResNet34"
             and type(pool).__name__ == "TSTP" and not model.training
-            and str(embedding.device) == "cpu"
+            and device in {"cpu", "cuda"}
+            and getattr(getattr(model, "hparams", None), "dither", None) == 0
             and callable(getattr(model, "forward_frames", None))
             and callable(getattr(model, "forward_embedding", None))):
         import torch
 
-        # Only the offline CPU worker. Keep FP32 and the original speaker
-        # masks; favor the convolution layout optimized by oneDNN.
-        if torch.backends.mkldnn.is_available():
+        # Keep FP32 and the original speaker masks. Favor the convolution
+        # layout optimized by oneDNN on CPU.
+        if device == "cpu" and torch.backends.mkldnn.is_available():
             model.resnet.to(memory_format=torch.channels_last)
         object.__setattr__(pipeline, "_embedding", _ActiveSpeakerEmbedding(embedding))
 
@@ -332,7 +353,6 @@ def run_worker(root: Path) -> None:
         model_name="turbo", device="cpu", diarize=True, diarization_device="cpu",
         min_speakers=2, max_speakers=8, load_asr=False, batch_size=8,
     )
-    _optimize_cpu(engine._diarization_pipeline)
     threading.Thread(target=heartbeat, daemon=True).start()
     while True:
         path = min(root.glob("*.flac"), key=lambda p: p.lstat().st_mtime_ns, default=None)

@@ -349,9 +349,11 @@ def test_web_schedule_coordinator_retries_deferred_missing_days(
     assert result["due"] is False
 
 
+@pytest.mark.parametrize("speaker_job", [False, True])
 def test_web_schedule_coordinator_retries_peer_owned_model_days(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    speaker_job: bool,
 ) -> None:
     database = tmp_path / "analysis.sqlite3"
     monkeypatch.setenv(
@@ -385,6 +387,7 @@ def test_web_schedule_coordinator_retries_peer_owned_model_days(
                         "download_limited": False,
                         "missing_days": [],
                         "pending_processing_days": ["2026-07-04"],
+                        "waiting_for_speakers": speaker_job,
                     },
                 },
             }
@@ -397,6 +400,10 @@ def test_web_schedule_coordinator_retries_peer_owned_model_days(
 
     with AnalysisStore(database) as store:
         result = store.list_feed_schedules()[0]
+        finished = datetime.fromisoformat(result["last_finished_at"])
+        assert store.claim_due_feed_schedule(now=finished + timedelta(seconds=30)) is None
+        retry = store.claim_due_feed_schedule(now=finished + timedelta(minutes=2))
+        assert (retry is not None) == speaker_job
     assert result["state"] == "deferred"
     assert result["last_run_date"] == ""
     assert result["backfill_start_date"] == "2026-07-03"

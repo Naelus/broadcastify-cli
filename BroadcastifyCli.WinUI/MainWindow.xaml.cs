@@ -6999,6 +6999,11 @@ public sealed partial class MainWindow : Window
             }
             if (!acquisitionLimited && lastResult?.DownloadLimited != true)
             {
+                if (lastResult is { WaitingForSpeakers: true, MissingDays.Count: 0 })
+                {
+                    return (lastResult, false, DateTimeOffset.UtcNow.AddMinutes(1).ToString("O"),
+                        "NAS labeling speakers. Checking for results in about a minute.");
+                }
                 return (
                     lastResult,
                     false,

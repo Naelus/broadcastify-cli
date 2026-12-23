@@ -630,6 +630,22 @@ def test_legacy_llama_model_reuses_main_gguf_from_older_hub_snapshot(
     )
 
 
+def test_qwen_reuses_only_a_complete_local_snapshot(tmp_path: Path) -> None:
+    model = "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M"
+    snapshots = tmp_path / "models--ggml-org--Qwen4-35B-A3B-GGUF" / "snapshots"
+    first, other = snapshots / "first", snapshots / "other"
+    first.mkdir(parents=True)
+    other.mkdir()
+    parts = [f"Qwen4-35B-A3B-Q4_K_M-{i:05d}-of-00003.gguf" for i in (1, 2, 3)]
+    for directory, part in zip((first, other, first), parts):
+        (directory / part).write_bytes(b"weights")
+    (first / parts[1]).touch()
+    assert resolve_local_llama_model(model, cache_roots=[tmp_path]) == (None, model)
+
+    (first / parts[1]).write_bytes(b"weights")
+    assert resolve_local_llama_model(model, cache_roots=[tmp_path]) == (first / parts[0], model)
+
+
 def test_missing_legacy_llama_model_migrates_to_available_quant(
     tmp_path: Path,
 ) -> None:
@@ -1322,8 +1338,12 @@ def test_incident_analysis_resumes_after_the_last_completed_model_window(
     assert client.incident_calls == 3
 
 
+@pytest.mark.parametrize("model, lines", [
+    ("length-limited-test-model", 4),
+    ("ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M", 492),
+])
 def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_parent(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, model: str, lines: int,
 ) -> None:
     archive_date = date(2026, 7, 12)
     transcript = tmp_path / "transcript.json"
@@ -1331,14 +1351,14 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
         json.dumps(
             {
                 "model": "turbo",
-                "duration": 300.0,
+                "duration": float(lines * 10),
                 "segments": [
                     {
-                        "start": float(index * 30),
-                        "end": float(index * 30 + 10),
+                        "start": float(index * 10),
+                        "end": float(index * 10 + 5),
                         "text": f"Routine retained radio segment {index}.",
                     }
-                    for index in range(4)
+                    for index in range(lines)
                 ],
             }
         ),
@@ -1350,7 +1370,7 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
         prompt = json["messages"][1]["content"]
         prompts.append(prompt)
         # A truncated answer must not be saved, even if it parses as JSON.
-        truncated = prompt.count("Routine retained radio segment") > 2
+        truncated = prompt.count("Routine retained radio segment") > lines // 2
         return FakeResponse(200, {"choices": [{
             "finish_reason": "length" if truncated else "stop",
             "message": {"content": '{"incidents": []}'},
@@ -1358,7 +1378,7 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
 
     monkeypatch.setattr("broadcastify_cli.analysis.requests.post", post)
     messages: list[str] = []
-    client = LlamaCppClient(model="length-limited-test-model")
+    client = LlamaCppClient(model=model)
     with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
         store.import_transcript("90001", archive_date, transcript)
         analyzer = IncidentAnalyzer(store, client, progress=messages.append)
@@ -1368,11 +1388,16 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
 
     assert result["windows"] == 1
     assert resumed["windows"] == 1
-    assert len(prompts) == 3  # one parent, two children and no replay
-    for index in range(4):
-        assert sum(f"Routine retained radio segment {index}." in p for p in prompts[1:]) == 1
+    if lines == 4:
+        assert len(prompts) == 3  # one parent, two children and no replay
+        assert any("subdividing" in message for message in messages)
+        prompts = prompts[1:]
+    else:
+        # No wasted 4,096-token attempt on the dense parent.
+        assert len(prompts) == 2
+    for index in range(lines):
+        assert sum(f"Routine retained radio segment {index}." in p for p in prompts) == 1
     assert checkpoint_count == 1
-    assert any("subdividing" in message for message in messages)
 
 
 def test_incident_analysis_subdivides_first_unfinished_window_on_resume(

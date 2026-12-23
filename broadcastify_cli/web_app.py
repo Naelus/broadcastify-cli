@@ -1870,6 +1870,10 @@ class FeedScheduleCoordinator:
                     else "Scheduled feed run completed."
                 )
                 next_request_at = str(quota.get("next_request_at") or "") if limited else ""
+                if (status == "deferred" and result.get("waiting_for_speakers")
+                        and not result.get("missing_days")):
+                    message = "NAS labeling speakers. Checking for results in about a minute."
+                    next_request_at = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
             else:
                 message = str(snapshot.get("error") or "Scheduled feed job failed.")
                 if (
