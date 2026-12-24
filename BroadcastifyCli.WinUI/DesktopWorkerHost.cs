@@ -16,6 +16,7 @@ internal sealed class DesktopWorkerHost
     private static string PipeName => "BroadcastifyDesktop-" + Convert.ToHexString(
         SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(Data).ToUpperInvariant())))[..24];
     private static string PauseMarker => Path.Combine(Data, "schedules.paused");
+    private const string ProbeParent = "BROADCASTIFY_DESKTOP_E2E_WORKER_PARENT";
     private static readonly SemaphoreSlim StartGate = new(1, 1);
     private WorkerClient? _worker;
     private DesktopSettings _settings = new();
@@ -55,13 +56,17 @@ internal sealed class DesktopWorkerHost
             var state = await SendAsync(Command.Refresh, 700).ConfigureAwait(false);
             if (state is null)
             {
-                using var started = Process.Start(new ProcessStartInfo
+                var launch = new ProcessStartInfo
                 {
                     FileName = Environment.ProcessPath!,
                     Arguments = "--desktop-worker",
                     UseShellExecute = false, CreateNoWindow = true,
                     WorkingDirectory = AppContext.BaseDirectory,
-                }) ?? throw new InvalidOperationException("Could not launch the Windows worker.");
+                };
+                if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(AppSettingsStore.TestDataRootEnvironment)))
+                    launch.Environment[ProbeParent] = Environment.ProcessId.ToString();
+                using var started = Process.Start(launch)
+                    ?? throw new InvalidOperationException("Could not launch the Windows worker.");
             }
             for (var attempt = 0; attempt < 24 && (state is null || state.Port == 0); attempt++)
             {
@@ -96,11 +101,13 @@ internal sealed class DesktopWorkerHost
 
     private async Task ServeAsync()
     {
-        using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
-            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        // Only isolated probes follow their launcher. A normal window is disposable.
+        using var probe = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(AppSettingsStore.TestDataRootEnvironment))
+            && int.TryParse(Environment.GetEnvironmentVariable(ProbeParent), out var pid)
+            ? Process.GetProcessById(pid) : null;
         try
         {
-            while (!_quit)
+            while (!_quit && probe?.HasExited != true)
             {
                 if (_turn.IsCompleted)
                 {
@@ -124,21 +131,26 @@ internal sealed class DesktopWorkerHost
                         _turn = Task.Run(() => DispatchAsync(_worker, _cancel.Token));
                     }
                 }
+                // Don't advertise the pipe during cold start. A client can time out
+                // before the first accept, leaving a broken instance that cannot
+                // accept another connection. Never reuse an instance after EOF.
+                using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 try
                 {
                     await pipe.WaitForConnectionAsync(timeout.Token);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(2));
                     var buffer = new byte[1];
-                    if (await pipe.ReadAsync(buffer, timeout.Token) != 1) continue;
+                    await pipe.ReadExactlyAsync(buffer, timeout.Token);
                     Apply((Command)buffer[0]);
                     var state = new State(Environment.ProcessId, Math.Clamp(_settings.LanSharePort, 1024, 65535),
                         _settings.LanShareEnabled, _paused, !_turn.IsCompleted, _reload);
                     await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(state) + "\n"), timeout.Token);
-                    await pipe.ReadAsync(buffer, timeout.Token); // Wait for the caller to consume the reply.
+                    await pipe.ReadExactlyAsync(buffer, timeout.Token); // Caller consumed the reply.
                 }
                 catch (Exception ex) when (ex is IOException or OperationCanceledException)
                 { /* An idle pipe or a disconnected window doesn't stop work. */ }
-                finally { if (pipe.IsConnected) pipe.Disconnect(); }
             }
         }
         finally

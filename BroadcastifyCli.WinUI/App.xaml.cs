@@ -104,9 +104,9 @@ public partial class App : Application
                 {
                     WindowsStartupManager.Configure("preserve");
                     if (WindowsStartupManager.IsEnabled()
-                        && !commandLine.Contains("--scheduled-host"))
+                        && !commandLine.Contains("--scheduled-host")
+                        && WindowsStartupManager.TryActivateOrStart())
                     {
-                        WindowsStartupManager.Start();
                         Exit();
                         return;
                     }

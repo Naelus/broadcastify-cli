@@ -72,7 +72,7 @@ internal static class WindowsStartupManager
         RemoveLegacyRunValue();
     }
 
-    internal static void Start()
+    internal static bool TryActivateOrStart()
     {
         // Opening the app again should reveal the existing host rather than
         // merely submitting an ignored second task instance.
@@ -87,7 +87,7 @@ internal static class WindowsStartupManager
                     {
                         ShowWindowAsync(process.MainWindowHandle, 9);
                         SetForegroundWindow(process.MainWindowHandle);
-                        return;
+                        return true;
                     }
                 }
                 catch (System.ComponentModel.Win32Exception) { /* Another user's process. */ }
@@ -100,7 +100,14 @@ internal static class WindowsStartupManager
                 "The Broadcastify Desktop sign-in task is not registered.");
         try
         {
+            // Task Scheduler may still be tracking the detached worker after
+            // its original window closed. IgnoreNew would swallow the launch.
+            const int taskRunning = 4;
+            if (Convert.ToInt32(task.State) == taskRunning &&
+                DesktopWorkerHost.SendAsync(DesktopWorkerHost.Command.Status).GetAwaiter().GetResult() is not null)
+                return false; // Open this window and attach to the existing owner.
             task.Run(null);
+            return true;
         }
         finally
         {
