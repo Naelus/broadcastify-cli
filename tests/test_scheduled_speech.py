@@ -50,9 +50,14 @@ def test_growing_recording_keeps_evidence_and_labels_only_the_changed_tail(tmp_p
         with path.open("rb") as clip:
             seconds = nas_speech._duration(clip.read(26))
         calls.append(seconds)
-        return [SpeakerTurn(seconds - 32, seconds - 27, "SPEAKER_01")]
+        turns = [SpeakerTurn(seconds - 32, seconds - 27, "SPEAKER_01")]
+        if len(calls) == 2:
+            # Decoder context precedes the verified join: don't recover it.
+            turns.insert(0, SpeakerTurn(3, 9, "SPEAKER_00"))
+        return turns
 
     def recognize(path, **kwargs):
+        assert isinstance(path, str), "Replayed covered speech or the previous revision"
         with Path(path).open("rb") as clip:
             seconds = nas_speech._duration(clip.read(26))
         prepared.set()
@@ -83,6 +88,56 @@ def test_growing_recording_keeps_evidence_and_labels_only_the_changed_tail(tmp_p
     audio = recording(tmp_path, 3)
     transcriber.transcribe_file(audio)
     assert calls[-1] == 900 and "message1" not in json.loads(transcript.read_bytes())["text"]
+
+
+def test_staged_tail_replays_empty_turn_once_at_the_original_time(tmp_path: Path) -> None:
+    from broadcastify_cli.transcription import stable_file_sha256
+
+    def fresh():
+        return LocalTranscriber(asr_engine="faster-whisper", diarize=True, min_speakers=2,
+                                max_speakers=8, load_models=False)
+
+    model = fresh()
+    model.backend_description = "fixture"
+    def decoded(words, seconds, voiced=0):
+        return [SimpleNamespace(words=[SimpleNamespace(start=a, end=b, word=text)
+                                       for a, b, text in words])], SimpleNamespace(
+            duration=seconds, duration_after_vad=voiced,
+        )
+
+    audio = recording(tmp_path, 1)
+    model._asr = SimpleNamespace(transcribe=lambda *a, **k: decoded([(1, 2, " first")], 300))
+    model._diarize = lambda *a, **k: [SpeakerTurn(1, 2, "A")]
+    transcript = model.transcribe_file(audio)
+    original = json.loads(transcript.read_bytes())["words"]
+
+    audio = recording(tmp_path, 2)
+    sha = stable_file_sha256(audio)
+    job = dict(audio=sha, offset=255, duration=345)
+    model._asr = SimpleNamespace(transcribe=lambda *a, **k: decoded([(80, 81, " last")], 345))
+    assert fresh().stage_words(audio, job, lambda: model)
+    prepared = nas_speech.PreparedSpeakers(sha, 255, 1, [
+        SpeakerTurn(4, 10, "A"), SpeakerTurn(40, 46, "B"), SpeakerTurn(40, 46, "B"),
+        SpeakerTurn(50, 57, "B"), SpeakerTurn(74, 80, "C"),
+    ])
+    calls = []
+    def replay(samples, **options):
+        assert options["vad_filter"] and options["word_timestamps"]
+        calls.append(len(samples) / 16000)
+        if calls[-1] == 8.5:
+            return decoded([(1, 2, " false"), (2, 3, " alarm")], 8.5, voiced=0)
+        return decoded([(0, .2, " padding"), (1, 2, " missed"), (2, 3, " call")], 7.5, voiced=6)
+
+    model._asr = SimpleNamespace(transcribe=replay)
+    assert fresh().finish_staged(audio, prepared, load=lambda: model) == transcript
+    result = json.loads(transcript.read_bytes())
+    assert sorted(calls) == [7.5, 8.5]
+    assert result["words"][:1] == original
+    assert result["text"] == "first missed call last"
+    assert [w["start"] for w in result["words"]] == [1, 295.25, 296.25, 335]
+    assert result["words"][1]["speaker"] == "T285:B"
+    assert result["asr_metadata"]["gap_recovery"]["recovered"] == 1
+    assert model.transcribe_file(audio) == transcript and len(calls) == 2
 
 
 def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: Path, monkeypatch) -> None:
@@ -155,7 +210,7 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
         prepared = nas_speech.offer(audio, checker, url, "test")
         assert prepared.turns == [SpeakerTurn(1, 2, "SPEAKER_01")]
         assert checker_for("small").finish_staged(audio, prepared) is None
-        published = checker.finish_staged(audio, prepared)
+        published = checker.finish_staged(audio, prepared, load=lambda: pytest.fail("No gaps to decode"))
         payload = json.loads(published.read_bytes())
         assert payload["words"] == [dict(start=1.1, end=1.8, speaker="SPEAKER_01", text=" radio")]
         assert payload["diarization_metadata"]["execution"] == "nas-cpu"

@@ -813,7 +813,10 @@ class JobRunner:
                     self.emit({"type": "stage", "stage": "transcribe", "date": day_label,
                                "message": f"Finishing speech for {day_label}"})
                     if isinstance(prepared, nas_speech.PreparedSpeakers) and combined:
-                        merged = cache_checker.finish_staged(combined, prepared, progress=detail)
+                        merged = cache_checker.finish_staged(
+                            combined, prepared, progress=detail,
+                            load=lambda: inference_transcriber(prepared_speakers=True),
+                        )
                         if merged is None:
                             merged = inference_transcriber(prepared_speakers=True).transcribe_file(
                                 combined, progress=detail, prepared=prepared,

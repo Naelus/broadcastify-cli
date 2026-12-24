@@ -600,6 +600,44 @@ def _decode_speech_tail(ffmpeg: str, path: Path, offset: float):
     return samples
 
 
+def _empty_speaker_clips(
+    turns: Sequence[SpeakerTurn], speech: TimedSpeech, tail_start: float,
+) -> list[tuple[float, float]]:
+    """Bound recovery to the tested turn lengths, entirely inside new audio."""
+    if not turns or not speech.duration or (speech.segments and not speech.words):
+        return []
+    # Include untimed-word segment fallbacks and nested intervals. A timestamp
+    # anywhere in the padded clip is a veto, not an invitation to rewrite it.
+    spans = speech.words + speech.segments
+    starts = sorted(row[0] for row in spans)
+    ends = sorted(row[1] for row in spans)
+    clips: list[tuple[float, float]] = []
+    for turn in sorted(turns, key=lambda t: t.start, reverse=True):
+        if not 5 <= turn.end - turn.start <= 9:
+            continue
+        start, end = turn.start - 0.75, turn.end + 0.75
+        if start < tail_start or end > speech.duration or (clips and end > clips[-1][0]):
+            continue
+        if bisect_left(starts, end) > bisect_right(ends, start):
+            continue
+        clips.append((start, end))
+        # A broken speaker track must not turn a refresh into another full pass.
+        if len(clips) == 64:
+            break
+    return clips
+
+
+def _speech_clip(ffmpeg: str, path: Path, start: float, duration: float):
+    import numpy as np
+
+    pcm = subprocess.run([
+        ffmpeg, "-nostdin", "-loglevel", "error", "-ss", str(start),
+        "-i", str(path), "-t", str(duration), "-vn", "-ac", "1", "-ar", "16000",
+        "-f", "f32le", "pipe:1",
+    ], check=True, capture_output=True, timeout=15).stdout
+    return np.frombuffer(pcm, dtype="<f4")
+
+
 def _speech_prefix(
     path: Path, signature: dict[str, Any] | None, fingerprint: str,
 ) -> _SpeechPrefix | None:
@@ -1129,6 +1167,58 @@ class LocalTranscriber:
                            getattr(info, "language", "en"), getattr(info, "language_probability", None),
                            self.backend_description, self.device, self.compute_type, started, time.time())
 
+    def _recover_empty_turns(
+        self, clips: Sequence[tuple[float, float]], path: Path, file_offset: float,
+        samples: Any, metadata: dict[str, object],
+        progress: Callable[[str], None] | None, load: Callable[[], LocalTranscriber] | None,
+    ) -> list[tuple[float, float, str]]:
+        if not clips:
+            return []
+        stats: dict[str, Any] = {"eligible": len(clips), "attempted": 0, "recovered": 0, "words": 0}
+        metadata["gap_recovery"] = stats
+        recovered = []
+        if progress:
+            progress(f"Checking {len(clips)} empty speaker turns for missed speech.")
+        try:
+            ffmpeg = find_ffmpeg() if samples is None else None
+            if samples is None and not ffmpeg:
+                stats["skipped"] = "no_decoder"
+                return []
+            model = load() if load else self
+            if model._asr is None:
+                stats["skipped"] = "no_model"
+                return []
+            for start, end in clips:
+                stats["attempted"] += 1
+                clip = (samples[round(start * 16000):round(end * 16000)] if samples is not None
+                        else _speech_clip(ffmpeg, path, file_offset + start, end - start))
+                if abs(len(clip) / 16000 - (end - start)) > 0.05:
+                    continue
+                # Remove DC bias only in this isolated copy. Keep Whisper's VAD:
+                # bypassing it produced plausible words even on digital silence.
+                segments, info = model._prepare_whisper(clip - clip.mean())
+                words = [(float(w.start), float(w.end), str(w.word))
+                         for segment in segments for w in (segment.words or [])
+                         if w.start is not None and w.end is not None and str(w.word).strip()]
+                voiced = getattr(info, "duration_after_vad", None)
+                if (not voiced or not math.isfinite(voiced) or voiced < (end - start - 1.5) / 2
+                        or not all(0 <= a <= b <= end - start + 0.05 for a, b, _ in words)):
+                    continue
+                # Padding supplies context only. Don't import neighboring calls.
+                inside = [(start + a, min(end, start + b), text) for a, b, text in words
+                          if 0.75 <= (a + b) / 2 < end - start - 0.75]
+                if len(inside) < 2 or _is_localized_repetition_collapse("".join(w[2] for w in inside)):
+                    continue
+                recovered.extend(inside)
+                stats["recovered"] += 1
+                stats["words"] += len(inside)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
+            # A failed optional replay must not discard a verified first pass.
+            stats["stopped"] = type(exc).__name__
+            if progress:
+                progress("Missed-speech replay unavailable; retaining the original transcription.")
+        return recovered
+
     def _words_key(self, signature, prefix, audio_hash: str) -> str:
         return digest(("faster-whisper:1", self.processing_fingerprint, self._speech_options,
                        audio_hash, signature, prefix.offset if prefix else 0.0))
@@ -1161,8 +1251,9 @@ class LocalTranscriber:
         return True
 
     def finish_staged(self, audio: Path, prepared: PreparedSpeakers,
-                      progress: Callable[[str], None] | None = None) -> Path | None:
-        """Merge a verified result without even allocating the ASR model."""
+                      progress: Callable[[str], None] | None = None, *,
+                      load: Callable[[], LocalTranscriber] | None = None) -> Path | None:
+        """Merge verified results, lazily loading ASR only for empty turns."""
         if (not words_path(audio).is_file() or self.asr_engine != "faster-whisper"
                 or not self.diarize or self.diarization_engine != COMMUNITY_DIARIZATION_ENGINE
                 or (self.min_speakers, self.max_speakers) != (2, 8)):
@@ -1179,13 +1270,14 @@ class LocalTranscriber:
         if speech is None:
             return None
         return self._recognize(audio, audio, progress, signature, prefix, stamp, prepared,
-                               cached_speech=speech)
+                               cached_speech=speech, load_for_gaps=load)
 
     def _recognize(
         self, audio_path: Path, inference_path: Path, progress: Callable[[str], None] | None,
         signature: dict[str, Any] | None, prefix: _SpeechPrefix | None, stamp: os.stat_result,
         prepared: PreparedSpeakers | None, samples: Any = None,
         cached_speech: TimedSpeech | None = None,
+        load_for_gaps: Callable[[], LocalTranscriber] | None = None,
     ) -> Path:
         transcript_dir = audio_path.parent / "transcripts"
         json_path = transcript_dir / f"{audio_path.stem}.json"
@@ -1312,6 +1404,23 @@ class LocalTranscriber:
                 language, language_probability, duration = speech.language, speech.probability, speech.duration
                 words = [TranscriptWord(start, end, text, speakers.lookup(start, end))
                          for start, end, text in speech.words]
+                if (turns and self.diarization_engine == COMMUNITY_DIARIZATION_ENGINE
+                        and self.asr_engine == "faster-whisper" and self.batch_size > 1
+                        and normalize_whisper_model_name(self.model_name) == "turbo"):
+                    # Speaker and word times are relative to the inference tail.
+                    # A staged NAS merge reads the original file, not a cut tail.
+                    clips = _empty_speaker_clips(
+                        turns, speech, prefix.through - prefix.offset if prefix else 0.0,
+                    )
+                    recovered = self._recover_empty_turns(
+                        clips, inference_path,
+                        prefix.offset if prefix and inference_path == audio_path else 0.0,
+                        samples, asr_metadata, progress, load_for_gaps,
+                    )
+                    if recovered:
+                        words.extend(TranscriptWord(a, b, text, speakers.lookup(a, b))
+                                     for a, b, text in recovered)
+                        words.sort(key=lambda word: word.start)
                 fallback_segments = [TranscriptSegment(start, end, text, speakers.lookup(start, end))
                                      for start, end, text in speech.segments]
 

@@ -111,5 +111,10 @@ audible speech. Marked three cues per clip before inspecting the new text.
 - Bypassing speech detection recovered 30/36 and emitted words on all nine
   controls, including digital silence. Do not bypass speech detection.
 - These are cue checks, not a word-error rate or a guarantee of accurate
-  identities, locations, or timing. They did not test an automatic merge.
-  Keep saved evidence intact and bound any future rescue to verified gaps.
+  identities, locations, or timing. The probe alone did not test an automatic merge.
+
+For 0.4.115 the Windows staged merge was then exercised with isolated audio
+copies, saved speech checkpoints and supplied speaker turns. The exported
+words retained 31/36 cues, with no words from nine quiet controls. A separate
+growing-recording check covered a nonzero offset and an unchanged second run.
+See [storage and resume](../reference/storage-and-resume.md) for the limits.

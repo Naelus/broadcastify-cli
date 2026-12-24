@@ -265,6 +265,16 @@ Live model tensors and retained speaker results remain valid.
   NAS speaker turns. It loads the local speaker model only if needed on that
   path. Windows still transcribes, analyzes and handles manual jobs. Keep
   the desktop scheduler running. The NAS never supplies replacement words.
+- For new batched faster-whisper Turbo work with Community-1, Windows checks
+  for 5–9 second speaker turns that have no timed speech even with 0.75 s of
+  padding on each side. It retries up to 64 non-overlapping clips, newest
+  first, removing only the clip's average offset and retaining voice detection.
+  At least half the turn must register as speech. At least two timed words
+  must land inside it. Padding provides context, not additional evidence.
+  This also applies when merging staged words with returned NAS labels.
+  See `asr_metadata.gap_recovery` in the transcript JSON for replay counts
+  when eligible gaps were found. Existing transcripts and verified prefixes
+  are not rescanned. No extra download, new model or history migration is needed.
 - A managed CUDA install retains its checksum-verified download cache and
   partial environment after cancellation; an exclusive lock prevents two app
   processes from mutating it, and only a verified profile is atomically
