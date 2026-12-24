@@ -73,7 +73,6 @@ public sealed partial class MainWindow : Window
     private FeedSearchResult? _selectedFeed;
     private CancellationTokenSource? _operationCancellation;
     private CancellationTokenSource? _pipelineCancellation;
-    private bool _queuedAcquisitionRunning;
     private CancellationTokenSource? _questionCancellation;
     private bool _exclusiveBusy;
     private bool _exclusiveJobRunning;
@@ -865,7 +864,7 @@ public sealed partial class MainWindow : Window
         // audit. Refresh on navigation and completion, and back off when idle.
         var visible = LibraryPage.Visibility == Visibility.Visible;
         var busy = _pipelineCancellation is not null || _exclusiveJobRunning
-            || _queuedAcquisitionRunning || _showingSharedJob;
+            || _showingSharedJob;
         // The timer itself supplies the ten-second cadence. Measuring it
         // again from the end of an audit would skip the next active tick.
         var interval = busy
@@ -953,7 +952,7 @@ public sealed partial class MainWindow : Window
             }
 
             var processing = status.Activity.Processing;
-            var desktopWorking = _pipelineCancellation is not null || _exclusiveJobRunning;
+            var desktopWorking = _pipelineCancellation is not null || _exclusiveJobRunning || _showingSharedJob;
             SystemProcessingText.Text = processing.Count == 0
                 ? desktopWorking
                     ? $"Desktop task: {StatusText.Text}"
@@ -4325,17 +4324,14 @@ public sealed partial class MainWindow : Window
         JobProgress.IsIndeterminate = false;
         JobProgress.Maximum = Math.Max(1, selectedDays.Count);
         JobProgress.Value = 0;
-        using var acquisitionCancellation = CancellationTokenSource.CreateLinkedTokenSource(pipeline.Token);
-        Task acquisition = Task.CompletedTask;
         try
         {
             if (selection.IncludeNetwork)
             {
                 AppendLog("Securing all selected source days before starting local model work.");
                 pausedForQuota = await AcquireLibraryDaysAsync(selectedDays, pipeline.Token);
-                // Newly available rolling slots must not wait for a long model pass.
-                acquisition = ContinueScheduledAcquisitionAsync(
-                    acquisitionCancellation.Token, selectedDays);
+                // Only this explicit selection belongs to the window. The
+                // background owner checks saved work while models are busy.
             }
             var retained = await worker.ListLibraryAsync(PersistedOutputDirectory(), pipeline.Token);
             foreach (var selected in selectedDays)
@@ -4356,7 +4352,6 @@ public sealed partial class MainWindow : Window
                         minimumSpeakers,
                         maximumSpeakers,
                         forceAllStages: true,
-                        allowQueuedAcquisition: selection.IncludeNetwork,
                         cancellationToken: pipeline.Token);
                 }
                 attempted++;
@@ -4374,8 +4369,6 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            acquisitionCancellation.Cancel();
-            await acquisition;
             pipeline.Dispose();
             if (ReferenceEquals(_pipelineCancellation, pipeline))
             {
@@ -4973,6 +4966,13 @@ public sealed partial class MainWindow : Window
         try
         {
             await ReleaseMediaForArchiveMutationAsync(recreatePlayers: false);
+            // The window's last Jobs snapshot may predate the confirmation.
+            // Recheck the independent owner after releasing playback.
+            var active = await _worker.SharedJobsRequestAsync("/active");
+            if (active.GetProperty("jobs").EnumerateArray().Any(row =>
+                SharedText(row, "feed_id") == selected.FeedId))
+                throw new InvalidOperationException(
+                    "This feed is still in use by a Windows job. Finish or cancel the job before deleting it.");
             result = await _worker.DeleteLibraryFeedAsync(
                 PersistedOutputDirectory(),
                 selected.FeedId,
@@ -5726,7 +5726,6 @@ public sealed partial class MainWindow : Window
         string? diarizationEngineOverride = null,
         bool forceSourceCheck = false,
         bool forceAllStages = false,
-        bool allowQueuedAcquisition = true,
         string accountProfileId = "default",
         CancellationToken cancellationToken = default)
     {
@@ -5792,15 +5791,8 @@ public sealed partial class MainWindow : Window
         if (shared is not null) cancellationToken = shared.Token;
         var sharedStatus = "completed";
         var sharedError = "";
-        using var acquisitionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        Task acquisition = Task.CompletedTask;
         try
         {
-            if (allowQueuedAcquisition && !_queuedAcquisitionRunning)
-            {
-                await AcquireQueuedLibraryAsync(cancellationToken);
-                acquisition = ContinueScheduledAcquisitionAsync(acquisitionCancellation.Token);
-            }
             await _worker.ContinueLocalDayAsync(
                 ApplyAnalysisProvider(new LocalProcessingRequest
                 {
@@ -5869,9 +5861,7 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            acquisitionCancellation.Cancel();
-            try { await acquisition; }
-            finally { if (shared is not null) await shared.FinishAsync(sharedStatus, sharedError); }
+            if (shared is not null) await shared.FinishAsync(sharedStatus, sharedError);
         }
     }
 
@@ -6479,77 +6469,6 @@ public sealed partial class MainWindow : Window
     private Task<bool> AcquireLibraryDaysAsync(IEnumerable<LibraryDay> days, CancellationToken token) =>
         new DesktopScheduleRunner(_worker!, CaptureUserSettings()).AcquireLibraryDaysAsync(days, token);
 
-    private async Task<bool> AcquireQueuedLibraryAsync(
-        CancellationToken cancellationToken, IReadOnlyList<LibraryDay>? selectedDays = null,
-        LibraryResumePlan? plan = null)
-    {
-        if (_worker is null || _libraryMutationBusy)
-        {
-            return false;
-        }
-        plan ??= await _worker.GetLibraryResumePlanAsync(PersistedOutputDirectory(), cancellationToken);
-        var queuedFeeds = plan.Feeds.Where(value => value.Scheduled || value.CatchUpSaved)
-            .Select(value => value.FeedId).ToHashSet(StringComparer.Ordinal);
-        var selected = (selectedDays ?? []).Select(value => (value.FeedId, value.ArchiveDate)).ToHashSet();
-        var days = plan.Days.Where(value => queuedFeeds.Contains(value.FeedId)
-            || selected.Contains((value.FeedId, value.ArchiveDate))).ToList();
-        var addedFeeds = days.Select(value => value.FeedId).Distinct()
-            .Where(value => _activePipelineFeedIds.Add(value)).ToList();
-        UpdateCommandAvailability();
-        try
-        {
-            return await AcquireLibraryDaysAsync(days, cancellationToken);
-        }
-        finally
-        {
-            _activePipelineFeedIds.ExceptWith(addedFeeds);
-            if (!_windowClosed)
-            {
-                UpdateCommandAvailability();
-            }
-        }
-    }
-
-    private async Task ContinueScheduledAcquisitionAsync(
-        CancellationToken cancellationToken, IReadOnlyList<LibraryDay>? selectedDays = null)
-    {
-        // Scheduled, manual, and resume workflows share one producer. Nested
-        // model operations must not start competing queue scans or workers.
-        if (_queuedAcquisitionRunning)
-        {
-            return;
-        }
-        _queuedAcquisitionRunning = true;
-        try
-        {
-            // The foreground caller just drained the same queue. Only a
-            // selected range still needs the other scheduled feeds checked.
-            if (selectedDays is null)
-                await Task.Delay(TimeSpan.FromMinutes(1), cancellationToken);
-            while (!cancellationToken.IsCancellationRequested && _worker is not null)
-            {
-                try
-                {
-                    await AcquireQueuedLibraryAsync(cancellationToken, selectedDays);
-                    await RefreshArchiveQuotaStatusAsync();
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    AppendLog($"Background acquisition will retry: {exception.Message}");
-                }
-                await Task.Delay(TimeSpan.FromMinutes(1), cancellationToken);
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // Checkpoint the producer before another foreground acquisition turn.
-        }
-        finally
-        {
-            _queuedAcquisitionRunning = false;
-        }
-    }
-
     private JobRequest CreateJobRequest(
         string feedId,
         DateTime startDate,
@@ -6625,15 +6544,8 @@ public sealed partial class MainWindow : Window
         if (shared is not null) cancellationToken = shared.Token;
         var sharedStatus = "completed";
         var sharedError = "";
-        using var acquisitionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        Task acquisition = Task.CompletedTask;
         try
         {
-            if ((request.Combine || request.Transcribe) && !_queuedAcquisitionRunning)
-            {
-                await AcquireQueuedLibraryAsync(cancellationToken);
-                acquisition = ContinueScheduledAcquisitionAsync(acquisitionCancellation.Token);
-            }
             var jobResult = await _worker.RunJobAsync(
                 request,
                 onMessage ?? HandleWorkerMessage,
@@ -6663,9 +6575,7 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            acquisitionCancellation.Cancel();
-            try { await acquisition; }
-            finally { if (shared is not null) await shared.FinishAsync(sharedStatus, sharedError); }
+            if (shared is not null) await shared.FinishAsync(sharedStatus, sharedError);
         }
     }
 
@@ -7498,15 +7408,8 @@ public sealed partial class MainWindow : Window
         _operationCancellation = new CancellationTokenSource();
         SetBusy(true, $"Analyzing {day.ArchiveDate}…", jobRunning: true);
         JobProgress.IsIndeterminate = true;
-        using var acquisitionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_operationCancellation.Token);
-        Task acquisition = Task.CompletedTask;
         try
         {
-            if (!_queuedAcquisitionRunning)
-            {
-                await AcquireQueuedLibraryAsync(_operationCancellation.Token);
-                acquisition = ContinueScheduledAcquisitionAsync(acquisitionCancellation.Token);
-            }
             var report = await _worker.AnalyzeDayAsync(
                 ApplyAnalysisProvider(new AnalysisRequest
                 {
@@ -7535,8 +7438,6 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            acquisitionCancellation.Cancel();
-            await acquisition;
             _operationCancellation.Dispose();
             _operationCancellation = null;
             JobProgress.IsIndeterminate = false;

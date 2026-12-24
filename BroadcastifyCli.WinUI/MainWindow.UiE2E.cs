@@ -233,12 +233,16 @@ public sealed partial class MainWindow
             await RefreshVisibleStatusAsync();
             Require(LibraryAttentionCountText.Text == "0" && _libraryDays.Count == 0,
                 "The isolated library did not initially report an empty backlog.");
+            await _worker.GetLibraryResumePlanAsync(libraryRoot, CancellationToken.None, dispatch: true);
 
             var dayDirectory = Path.Combine(libraryRoot, "999992", "20260101");
             Directory.CreateDirectory(dayDirectory);
             var audioPath = Path.Combine(dayDirectory, "combined_999992_20260101.mp3");
             // Discovery only needs retained bytes; this probe never decodes or plays audio.
             await File.WriteAllBytesAsync(audioPath, [1, 2, 3]);
+            var nextPass = await _worker.GetLibraryResumePlanAsync(libraryRoot, CancellationToken.None, dispatch: true);
+            Require(nextPass.Days.Any(day => day.HasCombined && day.ArchiveDate == "2026-01-01"),
+                "A warm background check missed a newly retained recording.");
             await RefreshVisibleStatusAsync();
             Require(LibraryAttentionCountText.Text == "1"
                     && _visibleLibraryDays.Count == 1
