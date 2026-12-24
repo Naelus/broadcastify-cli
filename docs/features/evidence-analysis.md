@@ -2,6 +2,13 @@
 
 ## Responsibilities
 
+Review and Ask use a consistent evidence snapshot. Range questions rank
+date-scoped vector batches before loading text, reject stale text hashes and
+reuse the indexed revision's timeline. Dense prompts budget the local context
+for both question and answer. The response reports sampling when examples
+are reduced; coverage and aggregate counts still include analyzed days with
+no reported incidents.
+
 The analysis layer imports timestamped transcripts into SQLite, indexes passages
 for retrieval, extracts structured incidents, writes daily and weekly briefs,
 answers date-range questions, and prepares exact evidence clips.

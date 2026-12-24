@@ -2930,14 +2930,25 @@ async function refreshMasterJobs() {
       }
     }
     const activeCount = value.jobs.filter(j => ["running","pausing","canceling"].includes(j.status)).length;
-    const queuedCount = value.jobs.filter(j => j.status === "queued").length;
+    const queuedCount = value.jobs.filter(j => ["queued","waiting_windows"].includes(j.status)).length;
     state.sharedJobLabel = `${activeCount} active · ${queuedCount} queued`;
     setBusyLabel(state.sharedJobLabel);
     byId("masterJobsConnection").className = "notice success";
     byId("masterJobsConnection").querySelector("strong").textContent = PREVIEW_BASE ? "Isolated sample library" : "Connected to Windows master";
     byId("masterJobsConnection").querySelector("span").textContent = `Live records checked ${new Date().toLocaleTimeString()}. Pausing a job preserves checkpoints; automatic downloads can continue.`;
+    if (value.jobs.some(job => job.owner === "follower")) {
+      byId("masterJobsConnection").className = "notice warning";
+      byId("masterJobsConnection").querySelector("strong").textContent = "Windows delivery pending";
+      byId("masterJobsConnection").querySelector("span").textContent = "Saved requests retry when Windows returns. Withdrawing a retry does not stop a job already accepted by Windows.";
+    }
     byId("sharedJobsList").innerHTML = value.jobs.length ? value.jobs.map(job => {
       const scope = job.scope || {};
+      if (job.owner === "follower") {
+        return `<article class="card"><strong>Feed ${html(job.feed_id)} · ${html(words(job.status))}</strong>
+          <p>${html(scope.start_date)} through ${html(scope.end_date)} · ${html(job.mode)}</p>
+          <p>${html(job.error)}</p>
+          <button class="button secondary small" data-shared-job="${html(job.id)}" data-job-action="cancel">Withdraw local retry</button></article>`;
+      }
       const progress = [...(job.events || [])].reverse().find(e => ["stage","progress"].includes(e.type));
       const canResume = ["paused","failed","canceled","waiting_quota","waiting_processing"].includes(job.status);
       const canStop = ["queued","running","paused","waiting_quota","waiting_processing"].includes(job.status);
@@ -2980,7 +2991,7 @@ byId("sendMasterJobForm").addEventListener("submit",async event => {
         account_profile_id:"automatic",use_saved_profile:true,analyze:full,
         job:{feed_id,start_date:start,end_date:end,combine:full,transcribe:full,diarize:full},
       }})});
-      toast(`${feed_id}: ${words(job.status)} on Windows (${job.id}).`);
+      toast(job.owner === "follower" ? job.error : `${feed_id}: ${words(job.status)} on Windows (${job.id}).`);
     }
     byId("sendMasterJobDetails").open = false;
     await refreshMasterJobs();

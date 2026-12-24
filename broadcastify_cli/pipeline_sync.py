@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import secrets
 import sqlite3
 from datetime import date, datetime, timezone
@@ -67,6 +68,10 @@ class PipelineSyncStore:
             );
             CREATE INDEX IF NOT EXISTS events_sequence_idx
                 ON events(sequence);
+            CREATE TABLE IF NOT EXISTS storage_receipts (
+                sequence INTEGER PRIMARY KEY, destination TEXT NOT NULL,
+                digest TEXT NOT NULL, verified_at TEXT
+            );
             CREATE TABLE IF NOT EXISTS cursors (
                 peer_url TEXT NOT NULL,
                 peer_node_id TEXT NOT NULL,
@@ -98,13 +103,43 @@ class PipelineSyncStore:
             """
         )
         self.connection.execute(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_version', ?)",
+            "INSERT INTO metadata(key, value) VALUES('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
             (str(PIPELINE_SYNC_SCHEMA_VERSION),),
         )
         self.connection.commit()
 
     def close(self) -> None:
         self.connection.close()
+
+    def await_storage_receipt(self, primary: str, sequence: int, feed: str, day: date, data: bytes) -> bool:
+        """Bind the exact exported analysis, audio and transcript to this publication."""
+        destination = hashlib.sha256(primary.encode()).hexdigest()
+        with self.connection as db:
+            result = db.execute("""
+                INSERT INTO storage_receipts(sequence,destination,digest)
+                SELECT sequence,?,? FROM events WHERE sequence=? AND kind='result' AND feed_id=? AND archive_date=?
+                ON CONFLICT(sequence) DO UPDATE SET destination=excluded.destination,digest=excluded.digest,
+                    verified_at=CASE WHEN destination=excluded.destination AND digest=excluded.digest THEN verified_at END
+            """, (destination, hashlib.sha256(data).hexdigest(), sequence, feed, day.isoformat()))
+            return result.rowcount == 1
+
+    def confirm_storage_receipt(self, primary: str, sequence: int, digest: str) -> bool:
+        with self.connection as db:
+            result = db.execute("""
+                UPDATE storage_receipts SET verified_at=? WHERE sequence=? AND destination=? AND digest=?
+                AND EXISTS(SELECT 1 FROM events WHERE sequence=? AND kind='result')
+            """, (_utc_now(), sequence, hashlib.sha256(primary.encode()).hexdigest(), digest, sequence))
+            return result.rowcount == 1
+
+    def storage_progress(self, primary: str) -> tuple[int, int]:
+        # A replacement publication must receive its own acknowledgment.
+        row = self.connection.execute("""
+            SELECT COUNT(r.verified_at),COUNT(*) FROM
+                (SELECT MAX(sequence) AS sequence FROM events WHERE kind='result' GROUP BY feed_id,archive_date) e
+            LEFT JOIN storage_receipts r ON e.sequence=r.sequence AND r.destination=?
+        """, (hashlib.sha256(primary.encode()).hexdigest(),)).fetchone()
+        return row[0], row[1]
 
     def node_id(self) -> str:
         row = self.connection.execute(

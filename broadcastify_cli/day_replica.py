@@ -46,7 +46,11 @@ def export_day(store: AnalysisStore, feed: str, day: date) -> dict[str, Any] | N
         }
 
 
-def receive_day(database: Path, feed: str, day: date, transcript: Path, value: dict[str, Any]) -> None:
+def revision_bytes(value: dict[str, Any]) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def receive_day(database: Path, feed: str, day: date, transcript: Path, value: dict[str, Any]) -> str:
     """Resolve IDs on the destination. A different recording cannot inherit citations."""
     root = transcript.parent.parent.absolute()
     audio = root / (transcript.stem + ".mp3")
@@ -56,7 +60,7 @@ def receive_day(database: Path, feed: str, day: date, transcript: Path, value: d
             or digest != sha256_file(transcript) or value["audio_sha256"] != sha256_file(audio)):
         raise ValueError("The analysis does not match the accepted recording and transcript.")
     # Keep the original portable record for recovery, independent of local row IDs.
-    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    data = revision_bytes(value)
     versions = root / ".storage-versions"
     if not versions.is_dir() or versions.resolve() != versions:
         raise ValueError("Invalid storage revision directory.")
@@ -112,3 +116,4 @@ def receive_day(database: Path, feed: str, day: date, transcript: Path, value: d
             vectors[model].append((by_index[index], text_hash, dimensions, base64.b64decode(encoded, validate=True)))
         for model, rows in vectors.items():
             store.save_embeddings("passage", rows, model)
+    return hashlib.sha256(data).hexdigest()

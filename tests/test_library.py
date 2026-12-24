@@ -652,7 +652,7 @@ def test_library_discovers_partial_and_analyzed_days(tmp_path: Path) -> None:
     ) == []
 
 
-def test_library_separates_working_audio_and_cleans_old_orphans(
+def test_reading_library_leaves_orphans_for_explicit_work_file_cleanup(
     tmp_path: Path,
 ) -> None:
     day = _day(tmp_path, "90004", "2026-07-29")
@@ -720,8 +720,12 @@ def test_library_separates_working_audio_and_cleans_old_orphans(
     ):
         os.utime(path, (old, old))
 
-    state = scan_local_library(tmp_path)[0]
+    from broadcastify_cli.workfiles import cleanup_orphaned_audio_work_files
 
+    before = scan_local_library(tmp_path)[0]
+    assert {orphan_raw, orphan_preparation, orphan_combine} == set(cleanup_orphaned_audio_work_files(day))
+    state = scan_local_library(tmp_path)[0]
+    assert before["working_storage_bytes"] > state["working_storage_bytes"]
     assert state["storage_bytes"] == raw.stat().st_size
     assert state["working_storage_bytes"] == (
         prepared.stat().st_size
@@ -767,8 +771,10 @@ def test_library_removes_prepared_audio_after_exact_diarization_cache(
     old = time.time() - 7_200
     os.utime(prepared, (old, old))
 
+    from broadcastify_cli.workfiles import cleanup_orphaned_audio_work_files
+    assert scan_local_library(tmp_path)[0]["working_storage_bytes"] == prepared.stat().st_size
+    assert cleanup_orphaned_audio_work_files(day) == [prepared]
     state = scan_local_library(tmp_path)[0]
-
     assert not prepared.exists()
     assert state["working_storage_bytes"] == 0
     assert state["storage_bytes"] == (

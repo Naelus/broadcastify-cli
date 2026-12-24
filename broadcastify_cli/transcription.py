@@ -44,6 +44,7 @@ from .portable_diarization import (
 )
 from .qwen_asr import SherpaQwen3Asr, normalize_qwen3_asr_model_name
 from .workfiles import work_file_owner_token
+from .speech_checkpoint import TimedSpeech, digest, words_path
 
 
 @dataclass(frozen=True)
@@ -759,6 +760,7 @@ class LocalTranscriber:
         self._asr = None
         self._external_asr = None
         self._batched = False
+        self._speech_options = (self.batch_size, device, device_index, compute_type)
         self.device_index = device_index
         self._diarization_pipeline = None
         self._portable_diarizer = None
@@ -1112,10 +1114,78 @@ class LocalTranscriber:
             **({"batch_size": self.batch_size} if self._batched else {}),
         )
 
+    def _timed_speech(self, audio: Any, prepared=None) -> TimedSpeech:
+        started = time.time()
+        raw, info = prepared.result() if prepared is not None else self._prepare_whisper(audio)
+        words, segments = [], []
+        for segment in raw:
+            before = len(words)
+            for word in getattr(segment, "words", None) or []:
+                if word.start is not None and word.end is not None:
+                    words.append((float(word.start), float(word.end), str(word.word)))
+            if len(words) == before and str(segment.text).strip():
+                segments.append((float(segment.start), float(segment.end), str(segment.text).strip()))
+        return TimedSpeech(words, segments, getattr(info, "duration", None),
+                           getattr(info, "language", "en"), getattr(info, "language_probability", None),
+                           self.backend_description, self.device, self.compute_type, started, time.time())
+
+    def _words_key(self, signature, prefix, audio_hash: str) -> str:
+        return digest(("faster-whisper:1", self.processing_fingerprint, self._speech_options,
+                       audio_hash, signature, prefix.offset if prefix else 0.0))
+
+    def stage_words(self, audio: Path, job: dict, load: Callable[[], LocalTranscriber]) -> bool:
+        """Transcribe a NAS-bound tail without writing any public evidence."""
+        if not self.diarize or self.asr_engine != "faster-whisper":
+            return False
+        signature = _combined_source_signature(audio)
+        if not signature or not 0 < job.get("duration", 0) <= 3 * 3600:
+            return False
+        transcript = audio.parent / "transcripts" / f"{audio.stem}.json"
+        prefix = _speech_prefix(transcript, signature, self.processing_fingerprint)
+        offset = prefix.offset if prefix else 0.0
+        if job.get("offset") != offset or job.get("audio") != stable_file_sha256(audio):
+            return False
+        identity = self._words_key(signature, prefix, job["audio"])
+        if TimedSpeech.load(audio, identity):
+            return False
+        model = load()
+        if model._words_key(signature, prefix, job["audio"]) != identity:
+            return False
+        with measure("transcribe", job["duration"], audio.parent.name):
+            samples = _decode_speech_tail(find_ffmpeg(), audio, offset) if prefix else str(audio)
+            speech = model._timed_speech(samples)
+            if (not speech.duration or abs(speech.duration - job["duration"]) > 1
+                    or stable_file_sha256(audio) != job["audio"]):
+                return False
+            speech.save(audio, identity)
+        return True
+
+    def finish_staged(self, audio: Path, prepared: PreparedSpeakers,
+                      progress: Callable[[str], None] | None = None) -> Path | None:
+        """Merge a verified result without even allocating the ASR model."""
+        if (not words_path(audio).is_file() or self.asr_engine != "faster-whisper"
+                or not self.diarize or self.diarization_engine != COMMUNITY_DIARIZATION_ENGINE
+                or (self.min_speakers, self.max_speakers) != (2, 8)):
+            return None
+        stamp = audio.stat()
+        signature = _combined_source_signature(audio)
+        transcript = audio.parent / "transcripts" / f"{audio.stem}.json"
+        prefix = _speech_prefix(transcript, signature, self.processing_fingerprint)
+        if (not signature or prepared.offset != (prefix.offset if prefix else 0.0)
+                or prepared.audio_sha256 != stable_file_sha256(audio)):
+            return None
+        key = self._words_key(signature, prefix, prepared.audio_sha256)
+        speech = TimedSpeech.load(audio, key)
+        if speech is None:
+            return None
+        return self._recognize(audio, audio, progress, signature, prefix, stamp, prepared,
+                               cached_speech=speech)
+
     def _recognize(
         self, audio_path: Path, inference_path: Path, progress: Callable[[str], None] | None,
         signature: dict[str, Any] | None, prefix: _SpeechPrefix | None, stamp: os.stat_result,
         prepared: PreparedSpeakers | None, samples: Any = None,
+        cached_speech: TimedSpeech | None = None,
     ) -> Path:
         transcript_dir = audio_path.parent / "transcripts"
         json_path = transcript_dir / f"{audio_path.stem}.json"
@@ -1133,16 +1203,21 @@ class LocalTranscriber:
             # ETA may fall back to an older transcript. Never use that
             # estimate to admit a recording to the overlapping memory path.
             seconds = audio_seconds(inference_path)
+        if (cached_speech is None and signature and self.asr_engine == "faster-whisper"
+                and words_path(audio_path).is_file()):
+            key = self._words_key(signature, prefix, stable_file_sha256(audio_path))
+            cached_speech = TimedSpeech.load(audio_path, key)
         whisper = None
         if prepared:
             turns = prepared.turns
-            self._diarization_details = {"execution": "nas-cpu", "elapsed_seconds": prepared.elapsed}
+            self._diarization_details = prepared.metadata()
             if progress:
-                progress("Verified NAS speaker turns; running transcription on Windows.")
+                progress("Verified NAS speaker turns; merging timed words." if cached_speech
+                         else "Verified NAS speaker turns; running transcription on Windows.")
         else:
             self._diarization_details = {}
             if (self.diarize and self.diarization_device == "cuda"
-                    and self._batched and self.device == "cuda"
+                    and not cached_speech and self._batched and self.device == "cuda"
                     and signature and samples is None and 0 < seconds <= 3 * 3600):
                 # Batched faster-whisper with a fixed language eagerly decodes,
                 # detects speech and prepares features on CPU. Do that alongside
@@ -1227,48 +1302,18 @@ class LocalTranscriber:
                     )
             else:
                 if progress:
-                    progress(f"Running Whisper {self.model_name} on {audio_path.name}")
-                if whisper is None:
-                    raw_segments, info = self._prepare_whisper(
-                        samples if samples is not None else str(inference_path)
-                    )
-                else:
-                    raw_segments, info = whisper.result()
-                language = getattr(info, "language", "en")
-                language_probability = getattr(info, "language_probability", None)
-                duration = getattr(info, "duration", None)
-                for segment in raw_segments:
-                    segment_text = str(segment.text).strip()
-
-                    segment_words = getattr(segment, "words", None) or []
-                    added_word = False
-                    for word in segment_words:
-                        if word.start is None or word.end is None:
-                            continue
-                        speaker = speakers.lookup(
-                            float(word.start), float(word.end)
-                        )
-                        words.append(
-                            TranscriptWord(
-                                start=float(word.start),
-                                end=float(word.end),
-                                text=str(word.word),
-                                speaker=speaker,
-                            )
-                        )
-                        added_word = True
-
-                    if not added_word and segment_text:
-                        fallback_segments.append(
-                            TranscriptSegment(
-                                start=float(segment.start),
-                                end=float(segment.end),
-                                text=segment_text,
-                                speaker=speakers.lookup(
-                                    float(segment.start), float(segment.end)
-                                ),
-                            )
-                        )
+                    progress("Reusing verified timed words." if cached_speech
+                             else f"Running Whisper {self.model_name} on {audio_path.name}")
+                speech = cached_speech or self._timed_speech(
+                    samples if samples is not None else str(inference_path), whisper)
+                if cached_speech:
+                    timing.skip = True
+                    asr_metadata.update(checkpoint_reused=True, started_at=speech.started, finished_at=speech.finished)
+                language, language_probability, duration = speech.language, speech.probability, speech.duration
+                words = [TranscriptWord(start, end, text, speakers.lookup(start, end))
+                         for start, end, text in speech.words]
+                fallback_segments = [TranscriptSegment(start, end, text, speakers.lookup(start, end))
+                                     for start, end, text in speech.segments]
 
             timing.units = float(duration or timing.units)
             if prefix:
@@ -1324,9 +1369,9 @@ class LocalTranscriber:
                 "model": actual_model,
                 "requested_model": self.model_name,
                 "asr_engine": self.asr_engine,
-                "asr_backend": self.backend_description,
-                "device": self.device,
-                "compute_type": self.compute_type,
+                "asr_backend": cached_speech.backend if cached_speech else self.backend_description,
+                "device": cached_speech.device if cached_speech else self.device,
+                "compute_type": cached_speech.compute if cached_speech else self.compute_type,
                 "language": language,
                 "language_probability": language_probability,
                 "duration": duration,
@@ -1373,6 +1418,8 @@ class LocalTranscriber:
                 ).hexdigest(),
             }
             current = audio_path.stat()
+            if prepared and payload["audio_sha256"] != prepared.audio_sha256:
+                raise RuntimeError("Recording changed while merging speaker labels; retry the retained audio.")
             if (current.st_size, current.st_mtime_ns, current.st_ino) != (
                 stamp.st_size, stamp.st_mtime_ns, stamp.st_ino
             ):
@@ -1390,13 +1437,16 @@ class LocalTranscriber:
                     json.dumps(payload, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
-                txt_temp.replace(txt_path)
-                json_temp.replace(json_path)
+                with measure("publish", day=audio_path.parent.name):
+                    txt_temp.replace(txt_path)
+                    json_temp.replace(json_path)
             finally:
                 txt_temp.unlink(missing_ok=True)
                 json_temp.unlink(missing_ok=True)
             if isinstance(self._external_asr, WindowsMlWhisperAsr):
                 self._external_asr.finalize_checkpoint(audio_path)
+            if cached_speech:
+                words_path(audio_path).unlink(missing_ok=True)
             return json_path
 
     def diarize_existing_transcript(

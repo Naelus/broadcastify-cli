@@ -242,7 +242,12 @@ Live model tensors and retained speaker results remain valid.
   changed days, verifies the files, retains displaced generations under
   `.storage-versions`, and publishes the accepted recording and transcript.
   Completed day analysis follows by content hash. A failed copy stays in the
-  journal; an enabled setting alone is not a storage receipt. No automatic
+  journal; an enabled setting alone is not a storage receipt. A matching NAS
+  version acknowledges a publication only after verifying the audio,
+  transcript and portable analysis revision and committing the import.
+  Windows shows receipts for the latest published revisions in System.
+  A correction invalidates its previous receipt. Pre-upgrade copies without
+  receipts are unconfirmed, not missing. No automatic
   cache eviction is supported. Do not put an active SQLite database on SMB.
 - Growing recordings reuse timed words and turns only across a verified
   prefix of the same source bytes, timeline and model settings. A quiet seam

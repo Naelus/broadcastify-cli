@@ -16,6 +16,7 @@ internal sealed partial class WorkerClient
     private string _lanNodeConfiguration = "";
     private string _libraryDirectory = "";
     private string _libraryDisplaySnapshot = "{}";
+    private string _dispatchSnapshot = "{}";
     private int _lanNodePort;
     private int _lanNodeShutdown;
 
@@ -92,7 +93,8 @@ internal sealed partial class WorkerClient
     public async Task<string> ConfigureLanNodeAsync(
         bool enabled,
         string outputDirectory,
-        int port)
+        int port,
+        bool localOnly = false)
     {
         await _lanNodeGate.WaitAsync();
         try
@@ -114,7 +116,7 @@ internal sealed partial class WorkerClient
                         ? outputDirectory
                         : Path.Combine(WorkingDirectory, outputDirectory));
             var boundedPort = Math.Clamp(port, 1024, 65535);
-            var configuration = $"{output}|{boundedPort}";
+            var configuration = $"{output}|{boundedPort}|{localOnly}";
             if (_lanNodeProcess is { HasExited: false }
                 && configuration.Equals(
                     _lanNodeConfiguration,
@@ -127,7 +129,8 @@ internal sealed partial class WorkerClient
             var startInfo = CreateStartInfo(
                 [
                     "-m", "broadcastify_cli.lan_node",
-                    "--host", "0.0.0.0",
+                    "--host", localOnly ? "127.0.0.1" : "0.0.0.0",
+                    .. (localOnly ? new[] { "--no-discovery" } : Array.Empty<string>()),
                     "--port", boundedPort.ToString(
                         System.Globalization.CultureInfo.InvariantCulture),
                     "--output-dir", output,
@@ -138,11 +141,13 @@ internal sealed partial class WorkerClient
                     "--working-dir", WorkingDirectory,
                     "--enable-job-relay",
                     "--no-background-sync",
+                    "--stop-on-eof",
                     "--parent-pid", Environment.ProcessId.ToString(
                         System.Globalization.CultureInfo.InvariantCulture),
                 ],
                 redirectStreams: false,
                 coordinatorPort: boundedPort);
+            startInfo.RedirectStandardInput = true;
             var process = new Process
             {
                 StartInfo = startInfo,
@@ -247,6 +252,22 @@ internal sealed partial class WorkerClient
             // TextChanged fires while the user is still editing. Keep the last
             // valid library until the UI's storage validation reports the path.
         }
+    }
+
+    internal void AttachToMaster(int port) => Volatile.Write(ref _lanNodePort, port);
+
+    internal bool MasterAlive => _lanNodeProcess is { HasExited: false };
+
+    internal async Task ShutdownMasterAsync()
+    {
+        Interlocked.Exchange(ref _lanNodeShutdown, 1);
+        var process = _lanNodeProcess;
+        if (process is not null && !process.HasExited)
+        {
+            process.StandardInput.Close();
+            await process.WaitForExitAsync().ConfigureAwait(false);
+        }
+        StopLanNodeCore();
     }
 
     public void StopLanNode()
@@ -412,17 +433,20 @@ internal sealed partial class WorkerClient
         JobRequest request,
         Action<JsonElement> onMessage,
         CancellationToken cancellationToken,
-        string accountProfileId = "default")
+        string accountProfileId = "default",
+        bool? scheduledAnalysis = null)
     {
         JobRunResult? result = null;
-        var json = JsonSerializer.Serialize(request, JsonOptions);
+        var json = scheduledAnalysis.HasValue
+            ? JsonSerializer.Serialize(new { job = request, analyze = scheduledAnalysis.Value }, JsonOptions)
+            : JsonSerializer.Serialize(request, JsonOptions);
         await RunWorkerAsync(
-            ["-m", "broadcastify_cli.worker", "run"],
+            ["-m", "broadcastify_cli.worker", scheduledAnalysis.HasValue ? "run-scheduled" : "run"],
             json,
             message =>
             {
                 if (message.TryGetProperty("type", out var type)
-                    && type.GetString() == "complete"
+                    && type.GetString() is "complete" or "scheduled_complete"
                     && message.TryGetProperty("result", out var value))
                 {
                     result = value.Deserialize<JobRunResult>(JsonOptions);
@@ -518,7 +542,8 @@ internal sealed partial class WorkerClient
         string feedId = "",
         string startDate = "",
         string endDate = "",
-        bool throughCurrent = false)
+        bool throughCurrent = false,
+        bool dispatch = false)
     {
         LibraryResumePlan? result = null;
         var arguments = new List<string>
@@ -540,19 +565,22 @@ internal sealed partial class WorkerClient
                 arguments.AddRange(["--end-date", endDate]);
             }
         }
+        if (dispatch) arguments.Add("--dispatch");
         await RunWorkerAsync(
             arguments,
-            null,
+            dispatch ? _dispatchSnapshot : null,
             message =>
             {
                 if (message.TryGetProperty("type", out var type)
                     && type.GetString() == "library_resume_plan")
                 {
                     result = message.Deserialize<LibraryResumePlan>(JsonOptions);
+                    if (dispatch && message.TryGetProperty("dispatch_snapshot", out var retained))
+                        _dispatchSnapshot = retained.GetRawText();
                 }
             },
             cancellationToken);
-        return result ?? new LibraryResumePlan();
+        return result ?? throw new InvalidOperationException("The worker returned no archive plan.");
     }
 
     public async Task SaveLibraryCatchUpAsync(

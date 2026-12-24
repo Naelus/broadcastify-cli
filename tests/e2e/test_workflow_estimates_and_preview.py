@@ -77,6 +77,41 @@ def test_idle_estimate_reuses_only_unchanged_finished_days(tmp_path, monkeypatch
     assert estimate()["has_stale_combined"]
 
 
+def test_schedule_discovery_finds_changed_evidence_even_across_a_journal_gap(tmp_path):
+    from broadcastify_cli.archive_cache import remember_complete_archive_day
+    from broadcastify_cli.library import ScheduleDiscovery, scan_local_library
+    from broadcastify_cli.pipeline_sync import PipelineSyncStore
+
+    root = tmp_path / "library"
+    database = root / "broadcastify-analysis.sqlite3"
+    day = date.today() - timedelta(days=9)
+    audio = _retained_analyzed_day(root, database, "90001", day, location="Main", start_seconds=10)
+    transcript = audio.parent / "transcripts" / (audio.stem + ".json")
+    remember_complete_archive_day(audio.parent, "90001", day, [])
+    with PipelineSyncStore(root) as journal:
+        journal.node_id()
+        journal.record_source("90001", day)
+        first = ScheduleDiscovery.resume(root, {})
+        assert scan_local_library(root, database, _discovery=first)[0]["is_complete"]
+        checkpoint = json.loads(json.dumps(first.snapshot()))
+        assert checkpoint["closed"]
+        # An out-of-band edit can leave the size and modification time alone.
+        stamp = transcript.stat()
+        original = transcript.read_bytes()
+        transcript.write_bytes(b" " + original[1:])
+        os.utime(transcript, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        journal.record_source("90001", day)
+        changed = ScheduleDiscovery.resume(root, checkpoint)
+        assert scan_local_library(root, database, _discovery=changed)[0]["evidence_update_pending"]
+        # Collapsing two publications loses the intervening event for this
+        # cursor. Even an unrelated feed now requires a full audit.
+        journal.record_source("90002", day)
+        journal.record_source("90002", day)
+        gap = ScheduleDiscovery.resume(root, checkpoint)
+        assert not gap.complete
+        assert scan_local_library(root, database, _discovery=gap) == scan_local_library(root, database)
+
+
 def test_whole_backlog_eta_is_shared_and_does_not_treat_a_schedule_as_a_worker(tmp_path, monkeypatch):
     from broadcastify_cli.archive_cache import remember_complete_archive_day
     for name in list(os.environ):

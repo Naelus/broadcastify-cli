@@ -83,6 +83,13 @@ not identified people or radio units.
 
 ## Growing-day reuse
 
+For eligible scheduled Community-1 clips, the Windows faster-whisper pass
+runs while the NAS labels the same audio. Unpublished timed words live only
+in the transcript cache. They bind the audio hash, timeline, seam and model
+settings. A verified response can be merged after restart without reloading
+Whisper. Windows can reuse the same words with locally computed labels on
+overflow. Only the final quality-checked revision is indexed or served.
+
 Transcription and diarization caches bind the exact combined-source signature.
 When new blocks append to an unchanged prefix, only safely reusable completed
 regions/chunks are retained. Changed blocks, uncertain overlap, model changes,

@@ -12,20 +12,18 @@ from . import nas_speech
 from .audio import combine_mp3_files, combined_output_is_current
 from .broadcastify import BroadcastifyClient, DownloadLimitExceeded
 from .lan_sync import (
-    LanArchiveCatalog,
     LanArchiveSyncClient,
     LanDownloadTurn,
     LanFeedSyncResult,
-    LanProcessingTurn,
     LanSyncResult,
     LanTranscriptSyncResult,
-    LanSyncError,
     merge_lan_sync_results,
 )
 from .models import JobRequest
 from .pipeline_sync import PipelineSyncStore
 from .transcription import LocalTranscriber
 from .workflow_eta import workflow_scope, measure
+from .workfiles import cleanup_orphaned_audio_work_files
 
 
 EventCallback = Callable[[dict[str, Any]], None]
@@ -611,7 +609,6 @@ class JobRunner:
 
         day_results: list[dict[str, Any]] = []
         pending_processing_days: list[str] = []
-        batched_processing_days: set[str] = set()
         waiting_for_speakers = False
         processing_roles = {
             "leader": 0,
@@ -636,12 +633,6 @@ class JobRunner:
             if not callable(current):
                 return []
             return list(current(inputs))
-
-        def sync_matching_transcripts(
-            archive_date: Any,
-            inputs: list[Path],
-        ) -> list[Path]:
-            return matching_transcripts(inputs)
 
         # Acquisition follows newest-first quota policy. Bounded model turns
         # must drain closed, older days first: a growing recent day must not
@@ -681,6 +672,8 @@ class JobRunner:
                 continue
 
             combined = None
+            if self.request.combine or self.request.transcribe:
+                cleanup_orphaned_audio_work_files(day_dir)
             offered = False
             if (self.request.max_processing_days is not None
                     and self.request.transcribe and self.request.diarize
@@ -695,7 +688,6 @@ class JobRunner:
                     previous_audio, day_dir / f"{stem}.manifest.json", audio_files,
                 ):
                     pending_processing_days.append(day_label)
-                    batched_processing_days.add(day_label)
                     self.emit({"type": "log", "stage": "transcribe", "message": (
                         f"New audio for {day_label} is retained; automatic speaker/"
                         f"transcript rebuilding is batched until {due}. "
@@ -732,10 +724,7 @@ class JobRunner:
             transcription_inputs = [combined] if combined else audio_files
             transcripts: list[Path] = []
             if cache_checker and transcription_inputs:
-                transcripts = sync_matching_transcripts(
-                    archive_date,
-                    transcription_inputs,
-                )
+                transcripts = matching_transcripts(transcription_inputs)
                 if transcripts:
                     processing_roles["local_cache"] += 1
                     self.emit(
@@ -743,7 +732,7 @@ class JobRunner:
                             "type": "log",
                             "stage": "lan_processing",
                             "message": (
-                                f"Reused matching local or LAN transcript artifacts "
+                                f"Reused matching local transcript artifacts "
                                 f"for {day_label}; the model was not run again."
                             ),
                         }
@@ -776,164 +765,66 @@ class JobRunner:
                     )
                     continue
 
-                processing_turn = LanProcessingTurn(role="uncoordinated")
                 if not transcripts:
-                    processing_roles[processing_turn.role] = (
-                        processing_roles.get(processing_turn.role, 0) + 1
-                    )
-                for warning in processing_turn.warnings:
-                    self.emit(
-                        {
-                            "type": "log",
-                            "stage": "lan_processing",
-                            "message": warning,
-                        }
-                    )
-
-                if not transcripts and processing_turn.role in {
-                    "completed",
-                    "deferred",
-                }:
-                    transcripts = sync_matching_transcripts(
-                        archive_date,
-                        transcription_inputs,
-                    )
-                    if not transcripts:
-                        pending_processing_days.append(day_label)
-                        self.emit(
-                            {
-                                "type": "log",
-                                "stage": "lan_processing",
-                                "message": (
-                                    f"Deferred model work for {day_label}; another "
-                                    "node owns or just completed the identical model/day. "
-                                    "This job will reconcile its artifacts again before exit."
-                                ),
-                            }
-                        )
-                elif not transcripts:
+                    processing_roles["uncoordinated"] += 1
                     prepared = None
+
+                    def transcription_progress(current: int, total: int, message: str) -> None:
+                        self.emit({"type": "progress", "stage": "transcribe", "current": current,
+                                   "total": total, "message": message, "date": day_label})
+
+                    def detail(message: str) -> None:
+                        transcription_progress(1, 1, message)
+
                     if offer_speakers and combined:
-                        prepared = nas_speech.offer(
-                            combined, cache_checker, primary_url, self.lan_sync.sync_key,
-                        )
-                        if prepared == "pending":
-                            waiting_for_speakers = True
-                            pending_processing_days.append(day_label)
-                            batched_processing_days.add(day_label)
-                            processing_roles["deferred"] += 1
-                            self.emit({"type": "log", "stage": "lan_processing", "message":
-                                       f"NAS labeling speakers for {day_label}; acquisition can continue."})
-                            day_results.append({"date": day_label, "audio_files": [str(path) for path in audio_files],
-                                                "transcripts": [], "combined_file": str(combined)})
-                            continue
-                        if prepared is None:
-                            self.emit({"type": "log", "stage": "lan_processing", "message":
-                                       f"Windows handling speaker overflow for {day_label}."})
-                    processing_days_started += 1
-                    transcriber = inference_transcriber(
-                        prepared_speakers=isinstance(prepared, nas_speech.PreparedSpeakers),
-                    )
-                    self.emit(
-                        {
-                            "type": "stage",
-                            "stage": "transcribe",
-                            "message": f"Transcribing {day_label}",
-                        }
-                    )
-
-                    def transcription_progress(
-                        current: int,
-                        total: int,
-                        message: str,
-                    ) -> None:
-                        self.emit(
-                            {
-                                "type": "progress",
-                                "stage": "transcribe",
-                                "current": current,
-                                "total": total,
-                                "message": message,
-                            }
-                        )
-
-                    if isinstance(prepared, nas_speech.PreparedSpeakers) and combined:
-                        transcripts = [transcriber.transcribe_file(
-                            combined, progress=lambda detail: transcription_progress(1, 1, detail),
-                            prepared=prepared,
-                        )]
-                    elif processing_turn.is_leader:
-                        heartbeat_manager = self.lan_sync.maintain_processing_lease(
-                            processing_turn
-                        )
-                        with heartbeat_manager as heartbeat:
-                            try:
-                                heartbeat.assert_active()
-                                transcripts = transcriber.transcribe_files(
-                                    transcription_inputs,
-                                    progress=transcription_progress,
-                                )
-                                heartbeat.assert_active()
-                                artifact_count = len(
-                                    LanArchiveCatalog(
-                                        self.request.output_dir,
-                                        enabled=True,
-                                        queue_enabled=False,
-                                    ).transcript_inventory(
-                                        self.request.feed_id,
-                                        archive_date,
-                                        processing_fingerprint,
-                                    )
-                                )
-                                minimum_artifacts = 3 * len(transcription_inputs)
-                                if artifact_count < minimum_artifacts:
-                                    raise LanSyncError(
-                                        "The completed model run did not publish a "
-                                        "complete hash-verified transcript artifact set."
-                                    )
-                            except Exception:
-                                warning = self.lan_sync.finish_processing_turn(
-                                    processing_turn,
-                                    outcome="failed",
-                                )
-                                if warning:
-                                    self.emit(
-                                        {
-                                            "type": "log",
-                                            "stage": "lan_processing",
-                                            "message": warning,
-                                        }
-                                    )
-                                raise
-                            else:
-                                warning = self.lan_sync.finish_processing_turn(
-                                    processing_turn,
-                                    outcome="complete",
-                                    artifact_count=artifact_count,
-                                )
-                                if warning:
-                                    self.emit(
-                                        {
-                                            "type": "log",
-                                            "stage": "lan_processing",
-                                            "message": warning,
-                                        }
-                                    )
-                        for warning in heartbeat.warnings:
-                            self.emit(
-                                {
-                                    "type": "log",
-                                    "stage": "lan_processing",
-                                    "message": warning,
-                                }
+                        with measure("speaker_collect" if offered else "speaker_offer", day=day_label):
+                            prepared = nas_speech.offer(
+                                combined, cache_checker, primary_url, self.lan_sync.sync_key,
                             )
+                        if prepared == "pending":
+                            job = nas_speech.pending(combined)
+                            if job:
+                                detail("NAS labeling speakers; Windows checking timed speech for this recording.")
+                                staged = cache_checker.stage_words(
+                                    combined, job, lambda: inference_transcriber(prepared_speakers=True),
+                                )
+                                if staged:
+                                    # Check just this digest, not every archive day. Do not hold
+                                    # the model slot waiting for remote inference to finish.
+                                    with measure("speaker_collect", day=day_label):
+                                        prepared = nas_speech.offer(
+                                            combined, cache_checker, primary_url, self.lan_sync.sync_key,
+                                            collect_digest=job["sha256"],
+                                        )
+                                if prepared == "pending":
+                                    processing_days_started += int(staged)
+                                    waiting_for_speakers = True
+                                    pending_processing_days.append(day_label)
+                                    processing_roles["deferred"] += 1
+                                    detail("Waiting for NAS labels; no partial transcript has been published.")
+                                    day_results.append({"date": day_label, "audio_files": [str(p) for p in audio_files],
+                                                        "transcripts": [], "combined_file": str(combined)})
+                                    continue
+                            else:
+                                prepared = None
+                        if prepared is None:
+                            detail("Windows handling speaker overflow.")
+                    processing_days_started += 1
+                    self.emit({"type": "stage", "stage": "transcribe", "date": day_label,
+                               "message": f"Finishing speech for {day_label}"})
+                    if isinstance(prepared, nas_speech.PreparedSpeakers) and combined:
+                        merged = cache_checker.finish_staged(combined, prepared, progress=detail)
+                        if merged is None:
+                            merged = inference_transcriber(prepared_speakers=True).transcribe_file(
+                                combined, progress=detail, prepared=prepared,
+                            )
+                        transcripts = [merged]
                     else:
-                        transcripts = transcriber.transcribe_files(
-                            transcription_inputs,
-                            progress=transcription_progress,
+                        transcripts = inference_transcriber(prepared_speakers=False).transcribe_files(
+                            transcription_inputs, progress=transcription_progress,
                         )
 
-            if transcripts and combined and offered:
+            if transcripts and combined and (offered or offer_speakers):
                 nas_speech.finish(combined)
             day_results.append(
                 {
@@ -965,32 +856,6 @@ class JobRunner:
                             archive_date,
                             processing_fingerprint,
                         )
-
-        # A peer may finish while this node processes another day. Pull those
-        # artifacts once more without waiting; anything still active remains a
-        # durable scheduled retry instead of being duplicated here.
-        if cache_checker and pending_processing_days:
-            still_pending: list[str] = []
-            by_date = {value["date"]: value for value in day_results}
-            for day_label in pending_processing_days:
-                if day_label in batched_processing_days:
-                    still_pending.append(day_label)
-                    continue
-                value = by_date[day_label]
-                inputs = (
-                    [Path(value["combined_file"])]
-                    if value["combined_file"]
-                    else [Path(path) for path in value["audio_files"]]
-                )
-                transcripts = sync_matching_transcripts(
-                    date.fromisoformat(day_label),
-                    inputs,
-                )
-                if transcripts:
-                    value["transcripts"] = [str(path) for path in transcripts]
-                else:
-                    still_pending.append(day_label)
-            pending_processing_days = still_pending
 
         completed_dates = {day for day, _files in downloaded_days}
         missing_days = [

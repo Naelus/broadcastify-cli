@@ -67,6 +67,47 @@ def workflow_result(event: dict[str, Any] | None) -> dict[str, Any] | None:
     return {"type":event.get("type"),"result":{k:v for k,v in result.items() if k in keys}}
 
 
+class RelayOutbox:
+    """Follower-side intents only; these rows can never launch a local worker."""
+
+    def __init__(self, root: Path, master: str) -> None:
+        self.path = root / PIPELINE_SYNC_DATABASE
+        self.master = master
+        with self.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS relay_outbox (
+                id TEXT PRIMARY KEY, master TEXT NOT NULL, feed TEXT NOT NULL,
+                start_day TEXT NOT NULL, end_day TEXT NOT NULL, full INTEGER NOT NULL,
+                created TEXT NOT NULL, rejected INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(master,feed,start_day,end_day,full))""")
+
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def add(self, feed: str, start: str, end: str, full: bool, created: str) -> dict:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT COUNT(*) FROM relay_outbox").fetchone()[0] >= 100:
+                raise ValueError("Too many pending Windows requests. Review the queue before adding another.")
+            key = self.master, feed, start, end, full
+            db.execute("""INSERT INTO relay_outbox(id, master, feed, start_day, end_day, full, created)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(master,feed,start_day,end_day,full)
+                DO UPDATE SET rejected=0""", (os.urandom(8).hex(), *key, created))
+            return dict(db.execute("""SELECT * FROM relay_outbox WHERE master=? AND feed=?
+                AND start_day=? AND end_day=? AND full=?""", key).fetchone())
+
+    def rows(self) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM relay_outbox WHERE master=? ORDER BY created", (self.master,))]
+
+    def settle(self, job_id: str, *, rejected: bool = False) -> None:
+        with self.connect() as db:
+            sql = "UPDATE relay_outbox SET rejected=1" if rejected else "DELETE FROM relay_outbox"
+            db.execute(sql + " WHERE master=? AND id=?", (self.master, job_id))
+
+
 class SharedJobs:
     def __init__(self, output_dir: Path) -> None:
         self.path = output_dir / PIPELINE_SYNC_DATABASE
@@ -93,18 +134,19 @@ class SharedJobs:
             c.execute("INSERT OR REPLACE INTO shared_jobs VALUES (?,?,?,?,?)",
                       (record["id"], json.dumps(record), request_json, position,record["status"]))
 
-    def records(self) -> list[dict[str, Any]]:
+    def records(self, *, include_history: bool = True) -> list[dict[str, Any]]:
         with self.connect() as c:
             # A single OR over live and recent jobs scanned all historical
             # JSON rows on every heartbeat. Keep the two index walks disjoint.
-            rows = c.execute("""SELECT record_json, position FROM shared_jobs
-                WHERE state NOT IN ('completed','failed','canceled')
-                UNION ALL
+            sql = """SELECT record_json, position FROM shared_jobs
+                WHERE state NOT IN ('completed','failed','canceled')"""
+            if include_history:
+                sql += """ UNION ALL
                 SELECT record_json, position FROM (
                     SELECT record_json, position FROM shared_jobs INDEXED BY shared_jobs_position
                     WHERE state IN ('completed','failed','canceled')
-                    ORDER BY position DESC LIMIT 30)
-                ORDER BY position""").fetchall()
+                    ORDER BY position DESC LIMIT 30)"""
+            rows = c.execute(sql + " ORDER BY position").fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def get(self, job_id: str) -> dict[str, Any] | None:

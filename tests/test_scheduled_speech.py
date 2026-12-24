@@ -101,7 +101,10 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
     thread.start()
     url = f"http://127.0.0.1:{server.server_port}"
     audio = recording(tmp_path, 1)
-    checker = LocalTranscriber(asr_engine="faster-whisper", diarize=True, load_models=False)
+    def checker_for(model="turbo"):
+        return LocalTranscriber(model_name=model, asr_engine="faster-whisper", diarize=True,
+                                min_speakers=2, max_speakers=8, load_models=False)
+    checker = checker_for()
     try:
         with requests.Session() as session:
             session.trust_env = False
@@ -111,6 +114,21 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
             assert response.status_code == 403
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
+        # A worker can exit after Whisper completes, before NAS inference does.
+        # A fresh process must recover only these words without loading Whisper.
+        from broadcastify_cli.speech_checkpoint import words_path
+        model = checker_for()
+        model.backend_description = "fixture"
+        model._asr = SimpleNamespace(transcribe=lambda *a, **k: (
+            [SimpleNamespace(text="radio", words=[SimpleNamespace(word=" radio", start=1.1, end=1.8)])],
+            SimpleNamespace(duration=300.0)))
+        job = nas_speech.pending(audio)
+        assert checker.stage_words(audio, job, lambda: model)
+        assert words_path(audio).exists()
+        assert not list((tmp_path / "transcripts").glob("*.json"))
+        assert not list((tmp_path / "transcripts").glob("*.txt"))
+        checker = checker_for()
+        assert not checker.stage_words(audio, job, lambda: pytest.fail("Recognized the same audio twice"))
         [clip] = list(spool.glob("*.flac"))
         second = tmp_path / "second"
         second.mkdir()
@@ -131,10 +149,18 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
                       duration=300, elapsed=50, turns=[dict(start=1, end=2, speaker="SPEAKER_01")])
         clip.with_suffix(".json").write_text(json.dumps(result), encoding="utf-8")
         assert nas_speech.offer(audio, checker, url, "test") is None
+        assert not list((tmp_path / "transcripts").glob("*.json"))
         result["sha256"] = clip.stem
         clip.with_suffix(".json").write_text(json.dumps(result), encoding="utf-8")
         prepared = nas_speech.offer(audio, checker, url, "test")
         assert prepared.turns == [SpeakerTurn(1, 2, "SPEAKER_01")]
+        assert checker_for("small").finish_staged(audio, prepared) is None
+        published = checker.finish_staged(audio, prepared)
+        payload = json.loads(published.read_bytes())
+        assert payload["words"] == [dict(start=1.1, end=1.8, speaker="SPEAKER_01", text=" radio")]
+        assert payload["diarization_metadata"]["execution"] == "nas-cpu"
+        assert payload["asr_metadata"]["checkpoint_reused"]
+        assert not words_path(audio).exists()
     finally:
         server.shutdown()
         server.server_close()

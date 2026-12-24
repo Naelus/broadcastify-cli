@@ -21,15 +21,6 @@ public sealed partial class MainWindow
         row.TryGetProperty(name, out var value) && value.TryGetInt32(out var count)
             ? count : 0;
 
-    private async Task<bool> SharedJobsOwnProcessingAsync()
-    {
-        await RefreshSharedJobsAsync();
-        return _sharedJobs.ValueKind == JsonValueKind.Array && _sharedJobs.EnumerateArray().Any(row =>
-            SharedText(row, "status") == "paused" ||
-            (SharedText(row, "owner") == "master" &&
-             SharedText(row, "status") is "queued" or "running" or "pausing" or "canceling"));
-    }
-
     private async Task RefreshSharedJobsAsync()
     {
         if (_worker is null || _refreshingSharedJobs) return;

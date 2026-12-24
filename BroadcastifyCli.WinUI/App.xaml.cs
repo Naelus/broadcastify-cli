@@ -72,6 +72,20 @@ public partial class App : Application
             {
                 ValidateWorkflowPreviewEnvironment();
             }
+            if (commandLine.Contains("--desktop-worker") || commandLine.Contains("--shutdown-background"))
+            {
+                if (workflowPreviewRequested || isolated &&
+                    Environment.GetEnvironmentVariable("BROADCASTIFY_DESKTOP_E2E_ISOLATED") != "1")
+                    throw new InvalidOperationException("A preview cannot run a background worker.");
+                if (isolated) ValidateWorkflowPreviewEnvironment();
+                if (commandLine.Contains("--desktop-worker"))
+                    Task.Run(DesktopWorkerHost.RunAsync).GetAwaiter().GetResult();
+                else if (Task.Run(() => DesktopWorkerHost.SendAsync(DesktopWorkerHost.Command.Quit, 15000))
+                    .GetAwaiter().GetResult() is null)
+                    Environment.ExitCode = 1;
+                Exit();
+                return;
+            }
             if (commandLine.Contains("--scheduled-host"))
             {
                 if (isolated || workflowPreviewRequested)

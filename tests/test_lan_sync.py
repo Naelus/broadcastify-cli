@@ -404,6 +404,8 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
         client = follower.state.master_client
         result = client.sync_changes(storage)
         assert result.result_events == 1, result.failures
+        with PipelineSyncStore(master) as journal:
+            assert journal.storage_progress(primary) == (1, 1)
         with AnalysisStore(client.storage_database) as store:
             replica = store.get_day(feed, day)
             assert replica["transcript_sha256"] == imported.transcript_sha256
@@ -417,6 +419,7 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
         source.write_text(json.dumps(payload), encoding="utf-8")
         with PipelineSyncStore(master) as journal:
             journal.record_result(feed, day, fingerprint)
+            assert journal.storage_progress(primary) == (0, 1)
         with monkeypatch.context() as patches:
             def offline(*_args):
                 raise OSError("connection lost")
@@ -430,6 +433,8 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
             replacement = store.import_transcript(feed, day, source, recording, recording.with_suffix(".manifest.json"))
             store.save_daily_summary(replacement.day_id, "Corrected dispatch.", [], "model", "v1", replacement.transcript_sha256)
         assert client.sync_changes(storage).result_events == 1
+        with PipelineSyncStore(master) as journal:
+            assert journal.storage_progress(primary) == (1, 1)
         with AnalysisStore(client.storage_database) as store:
             summary = store.get_latest_daily_summary(store.get_day(feed, day)["id"])
             assert (summary["summary"], summary["transcript_sha256"]) == ("Corrected dispatch.", replacement.transcript_sha256)

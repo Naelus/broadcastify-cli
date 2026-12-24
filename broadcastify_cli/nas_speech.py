@@ -35,6 +35,18 @@ class PreparedSpeakers:
     offset: float
     elapsed: float
     turns: list
+    accepted_at: float = 0
+    worker_started_at: float = 0
+    worker_finished_at: float = 0
+    collected_at: float = 0
+
+    def metadata(self) -> dict:
+        result = {"execution": "nas-cpu", "elapsed_seconds": self.elapsed}
+        if self.accepted_at:
+            result.update(offered_at=self.accepted_at, collected_at=self.collected_at)
+        if 0 < self.worker_started_at <= self.worker_finished_at:
+            result.update(worker_started_at=self.worker_started_at, worker_finished_at=self.worker_finished_at)
+        return result
 
 
 def _marker(audio: Path) -> Path:
@@ -71,7 +83,9 @@ def _verified_result(result: dict, job: dict) -> PreparedSpeakers:
                 or (turns and turn.start < turns[-1].start)):
             raise ValueError("Invalid speaker times or labels.")
         turns.append(turn)
-    return PreparedSpeakers(job["audio"], job["offset"], elapsed, turns)
+    return PreparedSpeakers(job["audio"], job["offset"], elapsed, turns,
+                            job.get("started", 0), float(result.get("worker_started_at", 0)),
+                            float(result.get("worker_finished_at", 0)), time.time())
 
 
 def _capacity(status: dict) -> float:
@@ -82,7 +96,8 @@ def _capacity(status: dict) -> float:
     return 0
 
 
-def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | str | None:
+def offer(audio: Path, checker: Any, url: str, key: str, *,
+          collect_digest: str = "") -> PreparedSpeakers | str | None:
     """One short poll or transfer. Never hold a scheduling turn for inference."""
     import requests
     from .audio import find_ffmpeg
@@ -92,6 +107,8 @@ def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | s
     marker = _marker(audio)
     # A timed-out job must not be admitted again under a fresh deadline.
     job = pending(audio, include_expired=True)
+    if collect_digest and (not job or job.get("sha256") != collect_digest):
+        return None
     try:
         endpoint = normalize_peer_url(url) + ROUTE
         with requests.Session() as session:
@@ -110,6 +127,8 @@ def offer(audio: Path, checker: Any, url: str, key: str) -> PreparedSpeakers | s
                     return data
 
             if job:
+                if not re.fullmatch(r"[0-9a-f]{64}", job["sha256"]):
+                    return None
                 result = poll(job["sha256"])
                 if result["state"] == "running":
                     return "pending" if 0 <= time.time() - job["started"] <= MAX_WAIT else None
@@ -368,7 +387,7 @@ def run_worker(root: Path) -> None:
             path.unlink()
             continue
         started = time.monotonic()
-        result = {"sha256": digest, "profile": PROFILE}
+        result = {"sha256": digest, "profile": PROFILE, "worker_started_at": time.time()}
         try:
             if stable_file_sha256(path) != digest:
                 raise ValueError("Input digest mismatch.")
@@ -379,6 +398,7 @@ def run_worker(root: Path) -> None:
                 os.link(path, source)
                 turns = engine._diarize(source)
             result.update(state="complete", duration=duration,
+                          worker_finished_at=time.time(),
                           turns=[asdict(turn) for turn in turns],
                           elapsed=round(time.monotonic() - started, 2))
             _write(target, result)

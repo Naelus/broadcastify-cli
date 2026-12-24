@@ -396,15 +396,14 @@ public sealed partial class MainWindow
                         ?? throw new InvalidOperationException("Could not claim the isolated schedule.");
                     Require(claimed.Id == saved.Id, "The probe claimed an unrelated schedule.");
                     _pipelineCancellation = scheduledStop;
-                    _checkingFeedSchedule = true;
-                    _scheduledCancellationRequestedByUser = false;
                     if (explicitCancel)
                     {
                         Cancel_Click(CancelButton, new RoutedEventArgs());
                         Require(scheduledStop.IsCancellationRequested,
                             "The Cancel action did not stop the active scheduled token.");
                     }
-                    await FinishInterruptedFeedScheduleAsync(claimed);
+                    await DesktopScheduleRunner.FinishInterruptedAsync(
+                        _worker, claimed, scheduledStop.IsCancellationRequested);
                     var persisted = (await _worker.ListFeedSchedulesAsync(CancellationToken.None))
                         .Single(value => value.Id == saved.Id);
                     Require(persisted.Enabled
@@ -421,8 +420,6 @@ public sealed partial class MainWindow
                 }
                 finally
                 {
-                    _checkingFeedSchedule = false;
-                    _scheduledCancellationRequestedByUser = false;
                     _pipelineCancellation = null;
                     await _worker.DeleteFeedScheduleAsync(saved.Id, CancellationToken.None);
                 }
@@ -471,6 +468,8 @@ public sealed partial class MainWindow
         IDisposable? observationScope = null;
         ContentDialog? dialog = null;
         CancellationTokenSource? probePipeline = null;
+        var originalSettings = AppSettingsStore.Load();
+        DesktopWorkerHost.State? host = null;
         using var portFinder = new System.Net.Sockets.TcpListener(
             System.Net.IPAddress.Loopback, 0);
         var feedId = $"9{Random.Shared.Next(10000, 99999)}";
@@ -479,7 +478,14 @@ public sealed partial class MainWindow
             portFinder.Start();
             var port = ((System.Net.IPEndPoint)portFinder.LocalEndpoint).Port;
             portFinder.Stop();
-            await worker.ConfigureLanNodeAsync(true, libraryRoot, port);
+            Require(AppSettingsStore.TrySave(originalSettings with
+            {
+                OutputDirectory = libraryRoot, LanShareEnabled = false, LanSharePort = port,
+            }), "Could not save the isolated loopback worker settings.");
+            host = await DesktopWorkerHost.AttachAsync();
+            Require(!host.Sharing && host.Port == port && host.Pid != Environment.ProcessId,
+                "Master did not start independently on the isolated loopback port.");
+            worker.AttachToMaster(host.Port);
 
             var job = CreateJobRequest(
                 feedId,
@@ -507,6 +513,17 @@ public sealed partial class MainWindow
 
             var first = await worker.SharedJobsRequestAsync("");
             var originalId = SharedText(first.GetProperty("jobs").EnumerateArray().Single(), "id");
+            worker.AttachToMaster(0);
+            var pausedState = await DesktopWorkerHost.SendAsync(DesktopWorkerHost.Command.Pause);
+            var reattached = await DesktopWorkerHost.AttachAsync();
+            Require(pausedState?.Paused == true && reattached.Paused && reattached.Pid == host.Pid,
+                "Reopening the window launched a second scheduler or lost the pause.");
+            worker.AttachToMaster(reattached.Port);
+            var activeJobs = await worker.SharedJobsRequestAsync("/active");
+            Require(SharedText(activeJobs.GetProperty("jobs").EnumerateArray().Single(), "id") == originalId,
+                "The job was lost or duplicated across reattachment.");
+            Require((await DesktopWorkerHost.SendAsync(DesktopWorkerHost.Command.Resume))?.Paused == false,
+                "Could not resume background dispatch.");
             await observation.FinishAsync("waiting_quota", "");
             observationScope.Dispose();
             observationScope = null;
@@ -633,7 +650,15 @@ public sealed partial class MainWindow
             Require(SharedText(canceled, "status") == "canceled",
                 "Cancel did not persist against the paused job's original ID.");
 
-            worker.StopLanNode();
+            using (var owner = System.Diagnostics.Process.GetProcessById(host.Pid))
+            {
+                Require(await DesktopWorkerHost.SendAsync(DesktopWorkerHost.Command.Quit) is not null,
+                    "Master did not confirm shutdown.");
+                await owner.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25));
+                Require(owner.ExitCode == 0, "The background worker did not exit cleanly.");
+            }
+            host = null;
+            worker.AttachToMaster(0);
             await RefreshSharedJobsAsync();
             Require(FullWorkflowEtaText.Text.Contains("disconnected", StringComparison.OrdinalIgnoreCase)
                     && !FullWorkflowEtaText.Text.Contains("estimated finish", StringComparison.OrdinalIgnoreCase),
@@ -664,6 +689,8 @@ public sealed partial class MainWindow
             }
             observationScope?.Dispose();
             dialog?.Hide();
+            if (host is not null) await DesktopWorkerHost.SendAsync(DesktopWorkerHost.Command.Quit);
+            AppSettingsStore.TrySave(originalSettings);
             worker.StopLanNode();
             _sharedJobs = previousJobs;
             _sharedWorkflowEta = previousWorkflowEta;

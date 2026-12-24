@@ -109,6 +109,7 @@ function New-IsolatedProcessStartInfo {
         $info.EnvironmentVariables[$name] = ""
     }
     $info.EnvironmentVariables["BROADCASTIFY_DESKTOP_E2E_ISOLATED"] = "1"
+    $info.EnvironmentVariables["BROADCASTIFY_CREDENTIAL_STORE"] = Join-Path $DataDirectory "isolated-credentials.json"
     return $info
 }
 

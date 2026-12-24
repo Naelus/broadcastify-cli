@@ -19,6 +19,23 @@ finish times. These estimates are advisory and do not change completion checks.
 
 ## Submit and control work
 
+Windows starts one worker per signed-in account. Closing the window releases
+playback and foreground operations but leaves the worker, its schedule and
+the shared queue running. Reopen to see Jobs. **Settings → Setup → Pause
+schedules** suspends recurring dispatch (including across restarts), not
+explicit jobs. Use the job controls to pause individual workflows. **Quit app
+and worker** stops both until the next launch. With sharing off, the queue is
+loopback-only. The maintenance script requests a clean exit even without a
+visible window. It refuses an upgrade if the worker cannot be stopped.
+
+On a matching follower release, the Master jobs form can queue a dated
+catch-up while Windows is offline. Only the feed, dates, mode and delivery
+identity are persisted for that destination. Delivery uses the saved Windows
+profile. Retries use the same ID, including after an acknowledgment is lost.
+Withdrawing a local retry cannot cancel work already accepted on Windows.
+The follower never starts its own scheduler. Interactive questions still
+require a live connection.
+
 Choose the followed feed, today or an explicit date range, and full workflow or
 downloads only. Submission uses that feed's saved Windows processing profile.
 The NAS can select several feeds; each receives its own job ID. New work queues
@@ -60,7 +77,8 @@ original identity rather than accumulating duplicate unfinished jobs.
 
 The existing pipeline journal stores job requests and records without embedded
 credentials. Master restart resumes queued/interrupted work from retained
-checkpoints. Interrupted native jobs transfer to the master queue; explicit
+checkpoints. Interrupted manual native jobs transfer to the master queue;
+interrupted recurring attempts return only to their original schedule. Explicit
 pauses survive restart. Recent completed/failed/canceled history is bounded in
 the list. Initial native registration must succeed before model work starts,
 so an unavailable companion cannot silently create competing unobserved work.

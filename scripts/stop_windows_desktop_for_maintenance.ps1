@@ -20,6 +20,7 @@ $initialSnapshot = @(Get-CimInstance Win32_Process)
 $appProcesses = @($initialSnapshot | Where-Object { $_.Name -ieq $appExecutableName })
 $trackedProcessIds = [System.Collections.Generic.HashSet[int]]::new()
 
+$workerHosts = @($appProcesses | Where-Object { $_.CommandLine -match '(?:^|\s)--desktop-worker(?:\s|$)' })
 foreach ($appProcess in $appProcesses) {
     [void]$trackedProcessIds.Add([int]$appProcess.ProcessId)
 }
@@ -38,6 +39,17 @@ foreach ($appProcess in $appProcesses) {
     $process = Get-Process -Id $appProcess.ProcessId -ErrorAction SilentlyContinue
     if ($null -ne $process -and -not $process.HasExited) {
         [void]$process.CloseMainWindow()
+    }
+}
+
+if ($workerHosts.Count -gt 0) {
+    $installed = Join-Path $env:LOCALAPPDATA 'Programs\Broadcastify Desktop\Broadcastify Desktop.exe'
+    if ($workerHosts.Count -ne 1 -or $workerHosts[0].ExecutablePath -ine $installed) {
+        throw 'An unexpected background host is running. Use Quit in its Windows app before maintenance.'
+    }
+    $stop = Start-Process -FilePath $installed -ArgumentList '--shutdown-background' -WindowStyle Hidden -Wait -PassThru
+    if ($stop.ExitCode -ne 0) {
+        throw 'Background host did not confirm shutdown. Maintenance was refused.'
     }
 }
 

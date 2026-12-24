@@ -25,12 +25,15 @@ import uuid
 from .pipeline_sync import PIPELINE_SYNC_DATABASE
 
 LABELS = {"combine": "Combine audio", "audio_setup": "Load audio models",
+          "speaker_offer": "Offer speaker audio", "speaker_collect": "Collect speaker labels",
+          "publish": "Publish verified evidence",
           "transcribe": "Transcription", "speakers": "Speaker labels",
           "analysis_setup": "Import and load analysis", "analysis": "Incident analysis",
           "summary": "Daily summaries", "index": "Search indexing", "download": "Downloads"}
 _scope = ContextVar("workflow_timing_scope", default=None)
 _timer = ContextVar("workflow_stage_timer", default=None)
 _FIELDS = {
+    "speaker_offer": (), "speaker_collect": (), "publish": (),
     "combine": (), "download": (),
     "audio_setup": ("model", "asr_engine", "device", "device_index", "compute_type", "diarize", "diarization_engine", "diarization_device", "asr_model_path"),
     "transcribe": ("model", "asr_engine", "device", "device_index", "compute_type", "batch_size", "asr_model_path"),

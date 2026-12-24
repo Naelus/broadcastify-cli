@@ -150,10 +150,17 @@ closed guard permits trusted-LAN reuse, local processing, and cache reuse only
 for days with a valid local completion snapshot. It does not authenticate,
 load archive listings, or request archive media. A locally proven range
 therefore completes normally, while a merely partial or unproven day retains
-the quota deferral. The desktop checks schedules while it is open; its
-visible, default-on Windows startup option keeps it available after user
-sign-in. An optional follower Web service can stay available under its own
+the quota deferral. The per-user Windows worker keeps checking after the
+window closes. Start with Windows can launch it after user sign-in.
+An optional follower Web service can stay available under its own
 service supervisor, but it is not a dependency of the Windows schedule.
+
+Scheduler discovery always rechecks recent, dirty and unfinished days. Its
+private in-memory hints expire after one hour, and journal resets, sequence
+gaps and ambiguous file layouts force verification. The display estimate is
+never a work plan. **Verify library** and manual range checks inspect files
+directly; actual acquisition and processing still verify their inputs. Merely
+viewing the library no longer removes temporary files.
 
 Schedules live in the evidence database and survive restart. An interrupted
 running schedule is returned to a deferred state on startup, waits one minute

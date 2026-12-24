@@ -248,7 +248,8 @@
                                 <Button x:Name="ResumeAllLibraryButton" Content="Resume / prioritize…"
                                         Click="ResumeAllLibrary_Click"
                                         ToolTipService.ToolTip="Finish local-only work first, then use the guarded rolling archive allowance one day at a time." />
-                                <Button x:Name="RefreshLibraryButton" Content="Refresh library"
+                                <Button x:Name="RefreshLibraryButton" Content="Verify library"
+                                        ToolTipService.ToolTip="Recheck all retained days from disk. No downloads or cleanup."
                                         Click="RefreshLibrary_Click" />
                             </StackPanel>
                         </Grid>
@@ -654,7 +655,7 @@
                                         </Grid>
                                         <InfoBar x:Name="FeedScheduleInfoBar" IsOpen="True" IsClosable="False" Severity="Informational"
                                                  Title="No feed schedules yet"
-                                                 Message="Daily schedules run while this desktop app is open; the NAS service can run its own schedules continuously." />
+                                                 Message="Windows runs schedules in the background. Manage the worker in Settings → Setup." />
                                         <TextBlock Text="Model, device, speaker, storage, and credential options are in Settings."
                                                    TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </StackPanel>
@@ -1113,6 +1114,11 @@
                                                            Text="Checking the current Windows startup preference…"
                                                            TextWrapping="Wrap"
                                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                <TextBlock x:Name="WorkerStateText" TextWrapping="Wrap"
+                                                           Text="Checking the background worker…" />
+                                                <Button x:Name="WorkerPauseButton" Content="Pause schedules" Click="WorkerPause_Click"/>
+                                                <Button Content="Quit app and worker" Click="QuitWorker_Click"
+                                                        ToolTipService.ToolTip="Stop background processing until the next launch. Saved schedules and checkpoints are kept." />
                                             </StackPanel>
                                         </Border>
                                         <Border Style="{StaticResource CardBorderStyle}">

@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from dotenv import dotenv_values
 
 from .process_tree import WorkerProcessTree
+from .shared_jobs import RelayOutbox
 from .workflow_eta import remaining_work, estimate_work, decorate_queue
 from .shared_jobs import SharedJobs, WORKFLOW_COMMANDS, ACTIVE_STATES, WAITING_STATES, process_alive, compact_event, workflow_result, safe_request
 from . import __version__
@@ -654,7 +655,7 @@ class JobManager:
         job.saved_at = time.monotonic()
 
     def _restore_jobs(self) -> None:
-        for row in self.shared.records():
+        for row in self.shared.records(include_history=False):
             if row.get("owner") == "desktop":
                 if row["status"] == "interrupted" or (row["status"] in ACTIVE_STATES and not process_alive(int(row.get("owner_pid") or 0))):
                     self._adopt_desktop_job(row)
@@ -682,6 +683,14 @@ class JobManager:
             row["status"] = "paused" if row["control"] == "pause" else "canceled"
             self.shared.save(row)
             return
+        if self.shared.request(row["id"]).get("schedule_owned"):
+            # The native schedule is already durable. Adopting this one-day
+            # attempt as an independent workflow would bypass Pause and replay
+            # it concurrently with the recovered schedule.
+            row.update(status="canceled", finished_at=utc_now(),
+                       error="Attempt interrupted; its saved schedule owns the retry.")
+            self.shared.save(row)
+            return
         job = JobRecord(id=row["id"],command=row["command"],feed_id=row.get("feed_id", ""),
             request=self.shared.request(row["id"]),account_profile_id=row.get("account_profile_id","default"),
             created_at=row["created_at"],events=row.get("events",[]),
@@ -691,19 +700,22 @@ class JobManager:
         self._save(job)
         self._launch(job)
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, *, active_only: bool = False) -> list[dict[str, Any]]:
         with self._lock:
             finished = sorted((j for j in self._jobs.values() if j.status in {"completed","failed","canceled"}
                 and j.thread is None),key=lambda j:j.created_at,reverse=True)
             for old in finished[50:]:
                 self._jobs.pop(old.id,None)
-            rows = {row["id"]: row for row in self.shared.records()}
+            rows = {row["id"]: row for row in self.shared.records(include_history=not active_only)}
             for row in rows.values():
                 if row.get("owner") == "desktop" and (row["status"] in ACTIVE_STATES or row["status"] == "interrupted"):
                     if row["status"] == "interrupted" or not process_alive(int(row.get("owner_pid") or 0)):
                         self._adopt_desktop_job(row)
                         row.update(self.shared.get(row["id"]) or {})
             rows.update({j.id: j.snapshot() for j in self._jobs.values()})
+            if active_only:
+                return [{k: r.get(k, "") for k in ("id", "owner", "status", "mode", "feed_id")}
+                        for r in rows.values() if r["status"] in {*ACTIVE_STATES, "queued", "paused"}]
             for row in rows.values():
                 if row["status"] in ACTIVE_STATES or row["status"] in {"queued", *WAITING_STATES}:
                     self._refresh_observed_scope(row, self.shared.request(row["id"]), force=False)
@@ -731,7 +743,7 @@ class JobManager:
             if previous is None:
                 # Native account handoffs and recurring quota retries are
                 # attempts of the same unfinished request, not new queue work.
-                for saved in self.shared.records():
+                for saved in self.shared.records(include_history=False):
                     if (saved.get("owner") == "desktop" and saved["status"] in WAITING_STATES
                         and not saved.get("control") and saved["command"] == command
                         and self.shared.request(saved["id"]) == safe_request(request)):
@@ -740,7 +752,9 @@ class JobManager:
                         value = {**value, "id":job_id, "created_at":saved["created_at"]}
                         break
             if (previous is None or previous["status"] not in ACTIVE_STATES) and bool(request.get("analyze") or (request.get("job") or request).get("transcribe")):
-                if any(r["owner"] == "master" and r["status"] in ACTIVE_STATES for r in self.list()):
+                if any(r["status"] in ACTIVE_STATES and r["id"] != job_id
+                       and (r["owner"] == "master" or r["mode"] == "full")
+                       for r in self.list(active_only=True)):
                     raise WebRequestError(409, "A shared job is using the master. Inspect Jobs before starting another model run.")
             record = {**(previous or {}), **value, "command": command, "owner": "desktop", "updated_at": utc_now()}
             record.pop("request", None)
@@ -928,7 +942,7 @@ class JobManager:
             while not self._closing and not job.cancel_requested:
                 with self._condition:
                     while not self._closing and not job.cancel_requested:
-                        rows = self.list()
+                        rows = self.list(active_only=True)
                         queued = [r for r in rows if r["status"] == "queued"]
                         active = [r for r in rows if r["id"] != job.id and r["status"] in ACTIVE_STATES]
                         if not active and (not queued or queued[0]["id"] == job.id):
@@ -1163,6 +1177,22 @@ class JobManager:
 
     def start(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
         request_payload = dict(payload)
+        relay_id = request_payload.pop("relay_request_id", None)
+        if relay_id is not None:
+            if not (command == "run-scheduled" and request_payload.get("use_saved_profile") is True
+                    and isinstance(relay_id, str) and re.fullmatch("[a-f0-9]{16}", relay_id)):
+                raise WebRequestError(400, "Invalid saved-profile delivery.")
+            with self._lock:
+                existing = self.shared.get(relay_id)
+                if existing:
+                    previous = self.shared.request(relay_id)
+                    selected = request_payload.get("job") or {}
+                    if (previous.get("relay_request_id") != relay_id
+                            or any(selected.get(k) != previous["job"].get(k)
+                                   for k in ("feed_id", "start_date", "end_date", "combine", "transcribe", "diarize"))
+                            or request_payload.get("analyze") != previous.get("analyze")):
+                        raise WebRequestError(409, "That delivery ID belongs to a different request.")
+                    return existing
         if command == "run-scheduled" and request_payload.pop("use_saved_profile", False):
             selected = dict(request_payload.get("job") or {})
             with AnalysisStore(self.database_path) as store:
@@ -1206,14 +1236,19 @@ class JobManager:
                     HTTPStatus.CONFLICT,
                     "Another archive or model job is already active. Wait for it or cancel it first.",
                 )
+            if relay_id and self.shared.get(relay_id):
+                # Another delivery won the race during profile lookup.
+                return self.start(command, payload)
             job = JobRecord(
-                id=secrets.token_hex(8),
+                id=relay_id or secrets.token_hex(8),
                 command=command,
                 feed_id=str((request_payload.get("job") or request_payload).get("feed_id") or "")[:40],
                 request={**(stdin_payload or request_payload),"account_profile_id":requested_profile_id},
                 account_profile_id=account_profile_id,
             )
             self._jobs[job.id] = job
+            if relay_id:
+                job.request["relay_request_id"] = relay_id
             self._save(job)
             # Register and start under the same lock so shutdown cannot miss a
             # worker between accepting its job and creating its thread.
@@ -1633,9 +1668,79 @@ def _remote_media_payload(value: Any) -> Any:
 class RemoteMasterJobManager:
     """Relay browser jobs to the authoritative Windows worker."""
 
-    def __init__(self, client: LanArchiveSyncClient) -> None:
+    def __init__(self, client: LanArchiveSyncClient, root: Path | None = None) -> None:
         self.client = client
         self.credential_store = None
+        self.outbox = RelayOutbox(root, client.master_url) if root is not None else None
+        self._delivery = threading.Lock()
+        self._stop = threading.Event()
+        self._retry: threading.Thread | None = None
+        if self.outbox and self.outbox.rows():
+            self._ensure_retry()
+
+    def _ensure_retry(self) -> None:
+        if self._retry is None:
+            self._retry = threading.Thread(target=self._retry_pending, daemon=True, name="master-delivery")
+            self._retry.start()
+
+    def _retry_pending(self) -> None:
+        while not self._stop.wait(20):
+            try:
+                self.flush()
+                with self._delivery:
+                    if not any(not row["rejected"] for row in self.outbox.rows()):
+                        self._retry = None
+                        return
+            except (sqlite3.Error, OSError):
+                continue
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._retry:
+            self._retry.join(timeout=2)
+
+    @staticmethod
+    def _queued(row: dict) -> dict:
+        return {"id": row["id"], "owner": "follower", "feed_id": row["feed"],
+                "command": "run-scheduled", "mode": "full" if row["full"] else "downloads",
+                "status": "delivery_rejected" if row["rejected"] else "waiting_windows",
+                "created_at": row["created"], "events": [],
+                "scope": {"feed_id": row["feed"], "start_date": row["start_day"], "end_date": row["end_day"]},
+                "error": "Windows rejected delivery. Check the saved profile and resubmit." if row["rejected"]
+                         else "Saved on this follower. Waiting for Windows to confirm delivery."}
+
+    def _deliver(self, row: dict) -> dict:
+        full = bool(row["full"])
+        payload = {"account_profile_id": "automatic", "use_saved_profile": True, "analyze": full,
+                   "relay_request_id": row["id"],
+                   "job": {"feed_id": row["feed"], "start_date": row["start_day"],
+                           "end_date": row["end_day"], "combine": full, "transcribe": full, "diarize": full}}
+        try:
+            response = self.client.start_master_job("run-scheduled", payload)
+        except (LanSyncError, OSError) as exc:
+            if isinstance(exc, LanRemoteRequestError) and exc.status < 500:
+                self.outbox.settle(row["id"], rejected=True)
+                row["rejected"] = True
+            return self._queued(row)
+        # A legacy master can supply a different ID. Acknowledge its reply
+        # once, but never infer delivery from connectivity or a matching date.
+        if not response.get("id"):
+            return self._queued(row)
+        self.outbox.settle(row["id"])
+        return _remote_media_payload(response)
+
+    def flush(self) -> None:
+        if not self.outbox:
+            return
+        with self._delivery:
+            for row in self.outbox.rows():
+                if self._stop.is_set():
+                    break
+                if not row["rejected"] and self._deliver(row)["status"] == "waiting_windows":
+                    break  # One offline probe, not one timeout per queued feed.
+
+    def _pending(self) -> list[dict]:
+        return [self._queued(row) for row in self.outbox.rows()] if self.outbox else []
 
     @staticmethod
     def _raise_web_error(exc: Exception) -> None:
@@ -1650,11 +1755,16 @@ class RemoteMasterJobManager:
         return dict(getattr(self.client, "last_workflow_eta", {}) or {})
 
     def list(self) -> list[dict[str, Any]]:
+        pending = self._pending()
         try:
-            return _remote_media_payload(self.client.list_master_jobs())
+            rows = _remote_media_payload(self.client.list_master_jobs())
         except (LanSyncError, OSError) as exc:
+            if pending:
+                self.client.last_workflow_eta = {"state": "unavailable", "message": "Waiting for Windows"}
+                return pending
             self._raise_web_error(exc)
-        raise AssertionError("unreachable")
+        confirmed = {row["id"] for row in rows}
+        return [row for row in pending if row["id"] not in confirmed] + rows
 
     def action(self, job_id: str, action: str) -> dict[str, Any]:
         try:
@@ -1664,6 +1774,28 @@ class RemoteMasterJobManager:
         raise AssertionError("unreachable")
 
     def start(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        job = payload.get("job")
+        # Only the saved-profile form can be parked. Never persist arbitrary
+        # request payloads, secrets, questions, paths or worker settings.
+        if (self.outbox and command == "run-scheduled" and payload.get("use_saved_profile") is True
+                and payload.get("account_profile_id") == "automatic" and isinstance(job, dict)
+                and set(job) == {"feed_id", "start_date", "end_date", "combine", "transcribe", "diarize"}
+                and isinstance(payload.get("analyze"), bool)
+                and all(job[k] is payload["analyze"] for k in ("combine", "transcribe", "diarize"))):
+            try:
+                first, last = (date.fromisoformat(job[k]) for k in ("start_date", "end_date"))
+                if (not re.fullmatch("[0-9]{1,20}", job["feed_id"]) or last > date.today()
+                        or not 0 <= (last - first).days <= 3650):
+                    raise ValueError("Select a valid feed and archive range.")
+                with self._delivery:
+                    row = self.outbox.add(job["feed_id"], first.isoformat(), last.isoformat(),
+                                          payload["analyze"], utc_now())
+                    result = self._deliver(row)
+                    if result["status"] == "waiting_windows":
+                        self._ensure_retry()
+                    return result
+            except (ValueError, TypeError) as exc:
+                raise WebRequestError(400, "Invalid or full pending Windows request queue.") from exc
         try:
             return _remote_media_payload(self.client.start_master_job(command, payload))
         except (LanSyncError, OSError) as exc:
@@ -1671,6 +1803,9 @@ class RemoteMasterJobManager:
         raise AssertionError("unreachable")
 
     def get(self, job_id: str) -> dict[str, Any]:
+        for row in self._pending():
+            if row["id"] == job_id:
+                return row
         try:
             return _remote_media_payload(self.client.get_master_job(job_id))
         except (LanSyncError, OSError) as exc:
@@ -1678,6 +1813,14 @@ class RemoteMasterJobManager:
         raise AssertionError("unreachable")
 
     def cancel(self, job_id: str) -> dict[str, Any]:
+        if self.outbox:
+            with self._delivery:
+                pending = next((row for row in self._pending() if row["id"] == job_id), None)
+                if pending:
+                    # Withdraw only the local retry, not an ambiguously
+                    # acknowledged job that could already be on Windows.
+                    self.outbox.settle(job_id)
+                    return {**pending, "status": "withdrawn"}
         try:
             return self.client.cancel_master_job(job_id)
         except (LanSyncError, OSError) as exc:
@@ -2428,7 +2571,7 @@ def create_server(
         lan_catalog.role == "follower" and master_client.master_url
     )
     jobs: JobManager | RemoteMasterJobManager = (
-        RemoteMasterJobManager(master_client)
+        RemoteMasterJobManager(master_client, root)
         if remote_master_enabled
         else JobManager(root, database, work, credential_store)
     )
@@ -3838,8 +3981,7 @@ def create_server(
             state.scheduler.close()
             # A follower owns no remote process; stopping its UI must not
             # cancel work on the Windows master.
-            if isinstance(state.jobs, JobManager):
-                state.jobs.close()
+            state.jobs.close()
             state.lan_reconciler.close()
             responder = getattr(self, "lan_discovery", None)
             if responder is not None:

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -292,12 +293,18 @@ def create_lan_node_server(
                 if kind == "day":
                     value = _day_payload(library, feed, day)
                 elif kind == "archive":
-                    from .day_replica import export_day
+                    from .day_replica import export_day, revision_bytes
                     primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
                     if not primary or urlparse(normalize_peer_url(primary)).hostname != self.client_address[0]:
                         raise FileNotFoundError
                     with AnalysisStore(relay_database_path) as store:
                         value = {"day": export_day(store, feed, day)}
+                    sequence = int((query.get("receipt_sequence") or ["0"])[0])
+                    if value["day"] and 0 < sequence < 2**63:
+                        with PipelineSyncStore(catalog.output_dir) as journal:
+                            if journal.await_storage_receipt(normalize_peer_url(primary), sequence,
+                                                            feed, day, revision_bytes(value["day"])):
+                                value["receipt_sequence"] = sequence
                 elif kind == "transcript":
                     value = _transcript_payload(library, feed, day,
                         max(0, int((query.get("offset") or [0])[0])),
@@ -370,6 +377,12 @@ def create_lan_node_server(
                     HTTPStatus.OK,
                     {"protocol": LAN_PROTOCOL, "library": library},
                 )
+                return
+            if parsed.path == "/api/lan/v1/jobs/active":
+                self._authorize()
+                if job_manager is None:
+                    raise FileNotFoundError
+                self._json(HTTPStatus.OK, {"protocol": LAN_PROTOCOL, "jobs": job_manager.list(active_only=True)})
                 return
             if parsed.path == "/api/lan/v1/jobs":
                 self._authorize()
@@ -612,6 +625,19 @@ def create_lan_node_server(
             raise FileNotFoundError
 
         def _post(self) -> None:
+            if urlparse(self.path).path == "/api/lan/v1/storage-receipt":
+                primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
+                if not primary or urlparse(normalize_peer_url(primary)).hostname != self.client_address[0]:
+                    raise FileNotFoundError
+                body = self._body()
+                sequence, digest = body.get("sequence"), body.get("digest")
+                if (not isinstance(sequence, int) or not 0 < sequence < 2**63
+                        or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+                    raise ValueError("Invalid storage receipt.")
+                with PipelineSyncStore(catalog.output_dir) as journal:
+                    accepted = journal.confirm_storage_receipt(normalize_peer_url(primary), sequence, digest)
+                self._json(HTTPStatus.OK, {"protocol": LAN_PROTOCOL, "accepted": accepted})
+                return
             if urlparse(self.path).path == "/api/lan/v1/activity/seen":
                 if job_manager is None:
                     raise FileNotFoundError
@@ -1001,6 +1027,8 @@ def create_lan_node_server(
         daemon_threads = True
 
         def server_close(self) -> None:
+            if job_manager is not None:
+                job_manager.close()
             reconciler = getattr(self, "lan_reconciler", None)
             if reconciler is not None:
                 reconciler.close()
@@ -1071,6 +1099,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", default="archives")
     parser.add_argument("--host", default="0.0.0.0", type=validate_lan_host)
     parser.add_argument("--port", type=int, default=8_766)
+    parser.add_argument("--stop-on-eof", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--advertise-url", default="")
     parser.add_argument(
         "--database",
@@ -1147,6 +1176,15 @@ def main() -> int:
         ),
     )
     _start_parent_watchdog(server, arguments.parent_pid)
+    if arguments.stop_on_eof:
+        def wait_for_owner() -> None:
+            # The Windows owner closes this private pipe on Quit or maintenance.
+            # No listener on the network can request a service shutdown.
+            for _ in sys.stdin:
+                pass
+            server.shutdown()
+
+        threading.Thread(target=wait_for_owner, daemon=True, name="master-control").start()
     print(
         json.dumps(
             {

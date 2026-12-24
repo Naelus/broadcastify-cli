@@ -26,6 +26,64 @@ from broadcastify_cli.storage import AnalysisStore
 from broadcastify_cli.web_app import create_server
 
 
+def test_disconnected_follower_delivers_once_after_a_lost_ack_and_restart(tmp_path, monkeypatch):
+    from broadcastify_cli.lan_sync import LanRemoteRequestError
+    from broadcastify_cli.web_app import JobManager, RemoteMasterJobManager
+
+    root, follower = tmp_path / "master", tmp_path / "follower"
+    root.mkdir()
+    (root / "cookies.json").write_text("{}")
+    monkeypatch.setenv("BROADCASTIFY_QUOTA_LEDGER", str(tmp_path / "quota.sqlite3"))
+    database = root / "broadcastify-analysis.sqlite3"
+    with AnalysisStore(database) as store:
+        store.save_feed_schedule({"feed_id": "90001", "feed_name": "Test", "run_time_local": "00:00",
+                                  "enabled": False, "job": {"model": "turbo", "transcribe": True}})
+    master = JobManager(root, database, root)
+    monkeypatch.setattr(master, "_execute", lambda *a: pytest.fail("Competing worker started"))
+    # Hold the model slot. This test cannot run the acquisition/model pipeline.
+    master.observe({"id": "0123456789abcdef", "command": "run-scheduled", "owner_pid": os.getpid(),
+                    "status": "running", "request": {"job": {"feed_id": "90002", "transcribe": True}}})
+
+    class Link:
+        master_url = "http://127.0.0.1:8766"
+        connected = False
+        lose_reply = True
+
+        def start_master_job(self, command, payload):
+            if not self.connected:
+                raise LanRemoteRequestError(503, "offline")
+            result = master.start(command, payload)
+            if self.lose_reply:
+                self.lose_reply = False
+                raise LanRemoteRequestError(503, "reply lost")
+            return result
+
+    link = Link()
+    follower.mkdir()
+    relay = RemoteMasterJobManager(link, follower)
+    try:
+        day = (date.today() - timedelta(days=5)).isoformat()
+        request = {"use_saved_profile": True, "account_profile_id": "automatic", "analyze": True,
+                   "job": {"feed_id": "90001", "start_date": day, "end_date": day,
+                           "combine": True, "transcribe": True, "diarize": True}}
+        saved = relay.start("run-scheduled", request)
+        assert saved["status"] == "waiting_windows"
+        assert master.shared.get(saved["id"]) is None
+        assert relay.start("run-scheduled", request)["id"] == saved["id"]
+        link.connected = True
+        relay.flush()
+        assert master.shared.get(saved["id"])["status"] == "queued"
+        relay.close()
+        relay = RemoteMasterJobManager(link, follower)
+        relay.flush()
+        assert relay.outbox.rows() == []
+        assert [r["id"] for r in master.list(active_only=True) if r["status"] == "queued"] == [saved["id"]]
+        assert not (follower / "broadcastify-analysis.sqlite3").exists()
+    finally:
+        relay.close()
+        master.close()
+
+
 def test_nas_reads_finished_master_evidence_and_rediscoverable_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import requests
     from broadcastify_cli.archive_cache import remember_complete_archive_day

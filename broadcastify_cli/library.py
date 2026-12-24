@@ -5,9 +5,11 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -1614,18 +1616,85 @@ class LibraryEstimateCache:
             self.complete.clear()
             self.revision = None
             self.checked_at = time.monotonic()
-        try:
-            info = database.stat()
-            wal = database.with_name(database.name + "-wal")
-            if wal.exists() and wal.stat().st_size:
-                return None
-            return (str(database.resolve()), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        except OSError:
+        return _stable_database_revision(database)
+
+
+def _stable_database_revision(database: Path) -> tuple | None:
+    try:
+        info = database.stat()
+        wal = database.with_name(database.name + "-wal")
+        if wal.exists() and wal.stat().st_size:
             return None
+        return (str(database.resolve()), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except OSError:
+        return None
 
 
-def _estimate_day_stamp(directory: Path, stored: dict[str, Any]) -> str | None:
-    """Cheap invalidation for display estimates only, never a completion proof."""
+@dataclass
+class ScheduleDiscovery:
+    """Private, process-lifetime hints for finding work. Never an ETA or a commit proof."""
+
+    complete: dict[Path, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    journal: str = ""
+    cursor: int = 0
+    audited: float = field(default_factory=time.monotonic)
+    revision: tuple | None = None
+    indexed: dict[tuple[str, date], dict[str, Any]] = field(default_factory=dict)
+
+    def database_revision(self, database: Path) -> tuple | None:
+        return _stable_database_revision(database)
+
+    @classmethod
+    def resume(cls, root: Path, snapshot: dict) -> ScheduleDiscovery:
+        from .pipeline_sync import PIPELINE_SYNC_DATABASE
+
+        result = cls()
+        path = root / PIPELINE_SYNC_DATABASE
+        if not path.is_file():
+            return result
+        try:
+            # Snapshot the high water mark BEFORE scanning. A concurrent publish
+            # will therefore be reconsidered on the following turn.
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
+                db.execute("BEGIN")
+                node = db.execute("SELECT value FROM metadata WHERE key='node_id'").fetchone()
+                if not node:
+                    return result
+                result.journal = str(node[0])
+                result.cursor = db.execute("SELECT COALESCE(MAX(sequence),0) FROM events").fetchone()[0]
+                if (not snapshot or snapshot.get("journal") != result.journal
+                        or not 0 <= time.monotonic() - snapshot["audited"] < 3600
+                        or not 0 <= snapshot["cursor"] <= result.cursor):
+                    return result
+                previous = snapshot["cursor"]
+                events = db.execute(
+                    "SELECT feed_id,archive_date FROM events WHERE sequence>? ORDER BY sequence LIMIT 513",
+                    (previous,),
+                ).fetchall()
+                if len(events) != result.cursor - previous or len(events) > 512:
+                    return result  # Compacted/replaced events or an unbounded gap.
+            dirty = {(str(feed), str(day)) for feed, day in events}
+            result.complete = {
+                Path(path): (stamp, day) for path, (stamp, day) in snapshot["closed"].items()
+                if (day["feed_id"], day["archive_date"]) not in dirty
+            }
+            result.audited = snapshot["audited"]
+            if not dirty and snapshot.get("revision"):
+                result.revision = tuple(snapshot["revision"])
+                result.indexed = {(str(row["feed_id"]), date.fromisoformat(row["archive_date"])): row
+                                  for row in snapshot["rows"]}
+        except (sqlite3.Error, OSError, KeyError, ValueError, TypeError):
+            return cls()
+        return result
+
+    def snapshot(self) -> dict:
+        return {"journal": self.journal, "cursor": self.cursor, "audited": self.audited,
+                "revision": self.revision, "rows": list(self.indexed.values()) if self.revision else [],
+                "closed": {str(path): entry for path, entry in self.complete.items()}} if self.journal else {}
+
+
+def _day_change_stamp(directory: Path, stored: dict[str, Any]) -> str | None:
+    """Cheap change detector, never a completion proof."""
     try:
         transcript = Path(stored["transcript_path"])
         stem = f"combined_{directory.parent.name}_{directory.name}"
@@ -1644,7 +1713,7 @@ def _estimate_day_stamp(directory: Path, stored: dict[str, Any]) -> str | None:
                         return None
                     if entry.is_file(follow_symlinks=False):
                         stat = entry.stat(follow_symlinks=False)
-                        files.append((folder.name, entry.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+                        files.append((folder.name, entry.name, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
         files.sort()
         # Don't send every historical file's metadata back through the UI pipe.
         inputs = (stored, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, files)
@@ -1661,22 +1730,26 @@ def scan_local_library(
     start_date: date | None = None,
     end_date: date | None = None,
     _estimate_cache: LibraryEstimateCache | None = None,
+    _discovery: ScheduleDiscovery | None = None,
 ) -> list[dict[str, Any]]:
-    """Inspect retained state. Only the whole-library display estimate may reuse prior checks."""
+    """Inspect retained state. Default, manual and scoped reads always verify files."""
 
     if feed_id is not None and not feed_id.isdigit():
         raise ValueError("Feed ID must contain only digits.")
     output_root = Path(output_dir)
     if feed_id is not None or start_date is not None or end_date is not None:
         _estimate_cache = None
-    elif _estimate_cache is not None:
+        _discovery = None
+    elif _estimate_cache is not None or _discovery is not None:
         output_root = output_root.resolve()
-    cleanup_pending_library_deletions(output_root)
+    if _estimate_cache is not None and _discovery is not None:
+        raise ValueError("Display estimates cannot drive schedule discovery.")
+    hints = _discovery or _estimate_cache
     database = Path(database_path) if database_path else output_root / "broadcastify-analysis.sqlite3"
     with AnalysisStore(database) as store:
-        revision = _estimate_cache.database_revision(database) if _estimate_cache else None
-        if _estimate_cache and revision is not None and revision == _estimate_cache.revision:
-            stored_days = _estimate_cache.indexed
+        revision = hints.database_revision(database) if hints else None
+        if hints and revision is not None and revision == hints.revision:
+            stored_days = hints.indexed
         else:
             stored_days = {
                 (str(value["feed_id"]), date.fromisoformat(str(value["archive_date"]))): value
@@ -1685,9 +1758,9 @@ def scan_local_library(
                     embedding_model=DEFAULT_EMBEDDING_MODEL,
                 )
             }
-            if _estimate_cache:
-                _estimate_cache.revision = revision
-                _estimate_cache.indexed = stored_days
+            if hints:
+                hints.revision = revision
+                hints.indexed = stored_days
         feed_names = _friendly_feed_names(store)
 
     keys = set(stored_days)
@@ -1714,7 +1787,7 @@ def scan_local_library(
                 ):
                     keys.add((feed_directory.name, archive_date))
 
-    # Only the background whole-library ETA may reuse closed, verified days.
+    # Display and dispatch have independent lifetimes and invalidation rules.
     # Keep recent source clocks and all unfinished work live on every pass.
     closed_before = date.today() - timedelta(days=2)
     reusable = {}
@@ -1725,9 +1798,9 @@ def scan_local_library(
         )
         stored = stored_days.get((feed_id, archive_date))
         stamp = None
-        if _estimate_cache is not None and stored and archive_date < closed_before:
-            stamp = _estimate_day_stamp(day_directory, stored)
-            cached = _estimate_cache.complete.get(day_directory)
+        if hints is not None and stored and archive_date < closed_before:
+            stamp = _day_change_stamp(day_directory, stored)
+            cached = hints.complete.get(day_directory)
             if stamp is not None and cached and cached[0] == stamp:
                 reusable[day_directory] = cached
                 day = cached[1].copy()
@@ -1735,13 +1808,13 @@ def scan_local_library(
                     day["feed_name"] = feed_names[feed_id]
                 results.append(day)
                 continue
-        cleanup_orphaned_audio_work_files(day_directory)
         day = _state_for_day(output_root, feed_id, archive_date, stored, feed_names.get(feed_id, ""))
-        if stamp is not None and day["is_complete"] and not day["needs_network"]:
+        if (stamp is not None and day["is_complete"] and not day["needs_network"]
+                and (_discovery is None or not day.get("source_check_due") and not day.get("awaiting_source"))):
             reusable[day_directory] = (stamp, day.copy())
         results.append(day)
-    if _estimate_cache is not None:
-        _estimate_cache.complete = reusable
+    if hints is not None:
+        hints.complete = reusable
     return sorted(results, key=lambda value: (value["archive_date"], value["feed_id"]), reverse=True)
 
 
@@ -1908,6 +1981,7 @@ def prepare_local_day(
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     day_directory = request.output_dir / request.feed_id / request.archive_date.strftime("%Y%m%d")
+    cleanup_orphaned_audio_work_files(day_directory)
     stem = f"combined_{request.feed_id}_{request.archive_date:%Y%m%d}"
     audio = day_directory / f"{stem}.mp3"
     transcript = day_directory / "transcripts" / f"{stem}.json"

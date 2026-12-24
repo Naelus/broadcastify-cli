@@ -12,7 +12,8 @@ internal sealed partial class WorkerClient
     {
         var port = Volatile.Read(ref _lanNodePort);
         if (port == 0) throw new InvalidOperationException("Enable Windows master sharing to use shared Jobs.");
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+            { Timeout = TimeSpan.FromSeconds(5) };
         var key = ReadPrivateSetting("BROADCASTIFY_LAN_SYNC_KEY");
         if (!string.IsNullOrWhiteSpace(key)) client.DefaultRequestHeaders.Add("X-Radio-Archive-LAN-Key", key);
         var url = $"http://127.0.0.1:{port}/api/lan/v1/jobs{path}";
@@ -30,11 +31,12 @@ internal sealed partial class WorkerClient
     }
 
     internal async Task<SharedJobObservation?> BeginSharedJobAsync(JobRequest request, bool analyze,
-        string accountProfile, bool automaticProfilePolicy, CancellationToken cancellationToken)
+        string accountProfile, bool automaticProfilePolicy, CancellationToken cancellationToken,
+        bool scheduleOwned = false)
     {
         if (Volatile.Read(ref _lanNodePort) == 0 || IsPreview) return null;
         var observation = new SharedJobObservation(this, request, analyze, accountProfile,
-            automaticProfilePolicy, cancellationToken);
+            automaticProfilePolicy, cancellationToken, scheduleOwned);
         await observation.PublishAsync("running").ConfigureAwait(false);
         observation.Start();
         return observation;
@@ -72,12 +74,13 @@ internal sealed partial class WorkerClient
         public CancellationToken Token => _work.Token;
 
         internal SharedJobObservation(WorkerClient client, JobRequest request, bool analyze,
-            string profile, bool automaticProfilePolicy, CancellationToken cancellationToken)
+            string profile, bool automaticProfilePolicy, CancellationToken cancellationToken, bool scheduleOwned)
         {
             _client = client;
             // The server persists only non-secret workflow settings.
             var persistedRequest = request with { AnalysisApiKey = null, HuggingFaceToken = null };
             _request = new { job = JsonSerializer.SerializeToElement(persistedRequest, JsonOptions), analyze,
+                schedule_owned = scheduleOwned,
                 account_profile_id = automaticProfilePolicy ? "automatic" : profile };
             _profile = profile;
             _feed = request.FeedId;

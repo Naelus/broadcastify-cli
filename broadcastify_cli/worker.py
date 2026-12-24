@@ -5,6 +5,7 @@ import gc
 import json
 import math
 import os
+import sqlite3
 import re
 import struct
 import sys
@@ -81,6 +82,7 @@ from .geography import CENSUS_ZCTA_YEAR, ZipCentroidCatalog
 from .jobs import JobRunner
 from .library import (
     LibraryEstimateCache,
+    ScheduleDiscovery,
     LocalProcessingRequest,
     build_archive_question_coverage,
     build_library_feed_coverage,
@@ -390,6 +392,7 @@ def run_scheduled_job() -> int:
                 "analysis_model",
                 "analysis_device",
                 "analysis_endpoint",
+                "analysis_api_key",
                 "analysis_api_key_env",
                 "codex_cli_path",
                 "allow_external_analysis",
@@ -509,6 +512,17 @@ def coordinated_activity_status(
                                         if remote["primary_storage"] else "NAS has not enabled primary storage")
         except (LanSyncError, ValueError, OSError, requests.RequestException):
             status["storage_status"] = "Primary NAS offline · Windows is retaining new work"
+        root = os.getenv("BROADCASTIFY_LIBRARY_ROOT")
+        if root and Path(root).is_dir():
+            try:
+                with PipelineSyncStore(root) as journal:
+                    verified, published = journal.storage_progress(normalize_peer_url(primary))
+                status["storage_status"] += (
+                    f" · NAS receipts: {verified}/{published} latest published days confirmed"
+                    " (unconfirmed does not mean missing)"
+                )
+            except (OSError, ValueError, sqlite3.Error, LanSyncError):
+                status["storage_status"] += " · Receipt status unavailable"
     emit(
         {
             "type": "coordinated_activity_status",
@@ -1557,15 +1571,23 @@ def library_resume_plan(
     start_date: str = "",
     end_date: str = "",
     through_current: bool = False,
+    *,
+    dispatch: bool = False,
 ) -> int:
     requested_start = date.fromisoformat(start_date) if start_date else None
     requested_end = date.fromisoformat(end_date) if end_date else None
     # Apply the caller's scope before hashing transcripts, not just when
     # filtering the final plan. Global catch-up still covers every feed.
-    days = scan_local_library(
-        Path(output_dir), DEFAULT_DATABASE, feed_id=feed_id.strip() or None,
-        start_date=requested_start, end_date=date.today() if through_current else requested_end,
-    )
+    discovery = ScheduleDiscovery.resume(Path(output_dir), json.load(sys.stdin)) if dispatch else None
+    if discovery is not None:
+        # The private scheduler owns one whole-library cursor, even if the
+        # outgoing queue is narrowed to one schedule for its remaining work.
+        days = scan_local_library(Path(output_dir), DEFAULT_DATABASE, _discovery=discovery)
+    else:
+        days = scan_local_library(
+            Path(output_dir), DEFAULT_DATABASE, feed_id=feed_id.strip() or None,
+            start_date=requested_start, end_date=date.today() if through_current else requested_end,
+        )
     with AnalysisStore(DEFAULT_DATABASE) as store:
         schedules = store.list_feed_schedules()
         catchups = store.list_library_catchups()
@@ -1579,6 +1601,8 @@ def library_resume_plan(
         requested_end_date=requested_end,
         requested_through_current=through_current,
     )
+    if discovery is not None:
+        result["dispatch_snapshot"] = discovery.snapshot()
     emit({"type": "library_resume_plan", **result})
     return 0
 
@@ -2284,6 +2308,7 @@ def build_parser() -> argparse.ArgumentParser:
     library.add_argument("--output-dir", default="archives")
     library.add_argument("--display", choices=("workflow", "full"))
     resume_library = subparsers.add_parser("library-resume-plan")
+    resume_library.add_argument("--dispatch", action="store_true", help=argparse.SUPPRESS)
     resume_library.add_argument("--output-dir", default="archives")
     resume_library.add_argument("--feed-id", default="")
     resume_library.add_argument("--start-date", default="")
@@ -2472,6 +2497,7 @@ def main() -> int:
                 arguments.start_date,
                 arguments.end_date,
                 arguments.through_current,
+                dispatch=arguments.dispatch,
             )
         if arguments.command == "question-coverage":
             return question_coverage(

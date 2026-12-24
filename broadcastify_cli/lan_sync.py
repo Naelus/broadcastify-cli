@@ -3469,15 +3469,20 @@ class LanArchiveSyncClient:
                                 for transcript in result.transcripts:
                                     if transcript.stem != f"combined_{feed_id}_{archive_date:%Y%m%d}":
                                         continue
-                                    analysis = self._master_request(
+                                    exported = self._master_request(
                                         "GET", "/api/lan/v1/review/archive?" + urlencode(
-                                            {"feed_id": feed_id, "date": archive_date.isoformat()}
+                                            {"feed_id": feed_id, "date": archive_date.isoformat(),
+                                             "receipt_sequence": sequence}
                                         ),
-                                    ).get("day")
+                                    )
+                                    analysis = exported.get("day")
                                     if analysis is not None:
                                         try:
-                                            receive_day(self.storage_database, feed_id, archive_date,
-                                                        transcript, analysis)
+                                            digest = receive_day(self.storage_database, feed_id, archive_date,
+                                                                 transcript, analysis)
+                                            if exported.get("receipt_sequence") == sequence:
+                                                self._master_request("POST", "/api/lan/v1/storage-receipt",
+                                                                     {"sequence": sequence, "digest": digest})
                                         except (KeyError, TypeError, sqlite3.Error) as exc:
                                             raise LanSyncError("Unable to import the matching day analysis.") from exc
                             result_events += 1
