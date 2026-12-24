@@ -1,0 +1,115 @@
+# Incident extraction: Gemma 4 vs Qwen4
+
+**Decision for 0.4.114: keep Gemma 4 12B as the reporting default.** Qwen4
+found more of the activity in the recordings, particularly in busy windows,
+but it also merged unrelated calls and introduced more unsupported details.
+It is worth considering for finding clips to review, not for replacing saved
+reports. Neither model's summary should substitute for the recording.
+
+## What the app returned
+
+| Measure | Gemma installed | Gemma CUDA | Qwen4 CUDA |
+|---|---:|---:|---:|
+| Reports after app validation and deduplication | 61 | 57 | 142 |
+| Graded (ambiguous excluded) | 59 | 55 | 138 |
+| Distinct activities matched / 295 | 57 | 53 | 125 |
+| Matched / graded; matched / references | 96.6%; 19.3% | 96.4%; 18.0% | 90.6%; 42.4% |
+| No match / extra duplicate reports | 2 / 0 | 2 / 0 | 11 / 2 |
+| Higher-risk matched / missed (22 total) | 3 / 19 | 4 / 18 | 12 / 10 |
+| Time within 60 s of a reference anchor | 53 | 51 | 117 |
+| Relevant citations without mixing or weak links | 48 | 44 | 89 |
+| Both time and citation checks passed | 48 | 44 | 88 |
+| Supported locations / locations graded | 27 / 45 | 30 / 44 | 68 / 107 |
+| Mixed unrelated calls | 9 | 7 | 28 |
+| Unsupported detail, wrong location or mixed calls | 24 | 24 | 95 |
+| **Strict reports (higher-risk subset)** | **35 (1)** | **31 (2)** | **34 (3)** |
+| Strict precision / recall | 59.3% / 11.9% | 56.4% / 10.5% | 24.6% / 11.5% |
+
+A **match** credits the core activity once, even if other details were wrong.
+A **strict** report also needs a clean citation to a reference line, a start
+within 60 seconds of a marked mention (not necessarily incident onset), and no
+material unsupported assertion, bad location, or merged call. Error categories
+overlap. Strict precision divides by graded reports; recall uses the full
+reference set. No model emitted a report on five separate acknowledgment-only
+controls. This small sample is not an estimate of false alarms in service.
+
+## Why the distinction matters
+
+The broad references include routine operational activity, not just notable
+incidents. The high-risk subset is small and judgment-based. In the four
+dense windows Qwen4 passed 16 strict checks versus 4 for installed Gemma;
+in the remaining twelve the counts were 18 versus 31. Only 10 strict matches
+were shared between those two runs. Combining all reports would also combine
+their mistakes; these numbers do not demonstrate a working ensemble.
+
+In a separate diagnostic replay of three windows, the validator rejected
+3 of 13 installed Gemma candidates, 4 of 13 CUDA Gemma candidates and
+7 of 45 Qwen4 candidates before fallback and deduplication. Some missed
+activities were never cited; other candidates failed the evidence-word or
+ten-minute gap checks. The validator checks important terms, not the truth
+of every detail. Do not solve missed events by disabling it. Replaying the
+same inputs changed the final outputs in eight of nine runs; these
+diagnostics do not reconstruct the original rejections.
+
+## Cost on an RTX 3090
+
+| Measurement, 16 windows | Gemma installed | Gemma CUDA | Qwen4 CUDA |
+|---|---:|---:|---:|
+| Total seconds / median window seconds | 493.94 / 12.53 | 332.88 / 11.72 | 411.53 / 14.78 |
+| Completions / output-limit retries | 22 / 3 | 18 / 1 | 21 / 1 |
+| GPU Wh | 47.85 | 32.58 | 38.19 |
+| Seconds / GPU Wh per strict report | 14.11 / 1.37 | 10.74 / 1.05 | 12.10 / 1.12 |
+| Server startup seconds, separate | 5.50 | 4.45–4.48 | 17.53 |
+
+Qwen4 took 23.6% more time and 17.2% more GPU energy than Gemma on the
+same CUDA runtime. The installed run spent more time on retries. Restricting
+to the 13 windows where **none** hit the output limit gave 161.15 / 147.83 /
+188.72 seconds and 19 / 20 / 21 strict reports, respectively. A single pass
+does not establish a stable speedup or rank a one-report difference.
+
+Timing covers incident extraction, splits, retries, fallback and deduplication.
+Energy is the NVIDIA board counter delta, including other board activity but
+not CPU, RAM or wall power. Qwen4 used host offload. These are not whole-day
+pipeline costs: no downloads, transcription, diarization, indexing, summaries,
+model startup or review time are charged to the extraction totals.
+
+## Review method and limits
+
+- Used the 0.4.114 extraction path at `f79b1d5` with a frozen set of 2,080
+  transcript lines. From 472 eligible source-days, selected 16 windows from
+  distinct source-days across two sources: four each quiet, ordinary, dense
+  and screened for high-risk terms. No prompt tuning on the comparison.
+- One assistant reviewer labeled reference activities before inspecting model
+  reports. Review used audio and transcript context, with targeted audio checks
+  instead of complete listening for parts of two windows. Reports from the
+  three runs were pooled, shuffled and graded without model names. A few
+  ambiguous matches and segment boundaries were adjudicated before unblinding.
+  This is not independent human ground truth. Sampling, ASR errors and which
+  activity merits a report all matter. No private evidence is included here.
+- Gemma 4 12B IT Q4_0 ran on the installed llama.cpp b9982 Vulkan setup and
+  b13435 CUDA 12.4. Qwen4-35B-A3B Q4_K_M used b13435 CUDA with
+  `--fit on --fit-target 3200 --threads 6`. The installed-to-CUDA comparison
+  changes both backend and build. Both models used the app's schema, 32,768
+  context, 4,096 output cap, seed and temperature zero. Dense Qwen4 inputs
+  split above 256 lines as in the app.
+
+## Separate finding: some speech never reached either model
+
+A 90-second excerpt can transcribe differently from a full day. On eight
+clips with a steady offset, removing the mean before speech detection improved
+listening-cue recovery from 7/24 to 17/24 on CUDA; a 60 Hz high-pass did the
+same. The saved full-day results already contained 16/24. An offset fix alone
+cannot address gaps on recordings without that bias.
+
+On 12 other dates, selected one 5–9 second diarized turn per date with no
+saved words even with 0.75 seconds of padding on both sides. All contained
+audible speech. Marked three cues per clip before inspecting the new text.
+
+- Replaying the centered clips with faster-whisper Turbo FP16 on CUDA and the
+  app's normal speech detection recovered **31/36 cues** in 3.15 seconds
+  of warm inference. Nine low-energy or silent controls yielded no words.
+- Bypassing speech detection recovered 30/36 and emitted words on all nine
+  controls, including digital silence. Do not bypass speech detection.
+- These are cue checks, not a word-error rate or a guarantee of accurate
+  identities, locations, or timing. They did not test an automatic merge.
+  Keep saved evidence intact and bound any future rescue to verified gaps.

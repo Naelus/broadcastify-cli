@@ -63,6 +63,11 @@ llama.cpp on CUDA-offload, Vulkan, Metal, and CPU. Provider abstraction permits
 OpenAI Responses, compatible endpoints, or a saved-login Codex harness, but
 local processing remains the default and external transcript sharing is opt-in.
 
+In the [incident extraction comparison](../validation/incident-models.md),
+Qwen4 found more calls, but only 25% of its graded reports passed all checks
+versus 59% for installed Gemma. Keep Gemma for reporting and use the cited
+recording to check important details. This comparison is separate from Qwen3-ASR.
+
 ## Unified models evaluated
 
 VibeVoice-ASR 8B BF16 directly emitted speaker/timestamp/text records and
