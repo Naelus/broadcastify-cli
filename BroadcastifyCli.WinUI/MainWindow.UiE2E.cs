@@ -268,10 +268,31 @@ public sealed partial class MainWindow
                     && ReferenceEquals(_libraryMediaPlayer.Source, playbackSource)
                     && ReferenceEquals(_selectedLibraryDay, selectedDay),
                 "Review did not refresh the whole queue without replacing playback selection.");
+            System.Diagnostics.ProcessStartInfo OfflinePython() => new()
+            {
+                FileName = _worker.IsBundledRuntime ? WorkerClient.BundledPythonPath
+                    : Environment.GetEnvironmentVariable("BROADCASTIFY_PYTHON")
+                        ?? (File.Exists(Path.Combine(_worker.RepositoryRoot, ".venv", "Scripts", "python.exe"))
+                            ? Path.Combine(_worker.RepositoryRoot, ".venv", "Scripts", "python.exe") : "python.exe"),
+                WorkingDirectory = _worker.RepositoryRoot,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
             var replacement = audioPath + ".part";
-            await File.WriteAllBytesAsync(replacement, [4, 5, 6]);
-            File.Move(replacement, audioPath, overwrite: true);
-            Require(File.ReadAllBytes(audioPath)[0] == 4
+            await File.WriteAllBytesAsync(replacement, [4, 5, 6, 7]);
+            var publish = OfflinePython();
+            publish.ArgumentList.Add("-c");
+            publish.ArgumentList.Add("import sys; from pathlib import Path; "
+                + "from broadcastify_cli.audio import _publish_combined_audio; "
+                + "_publish_combined_audio(Path(sys.argv[1]), Path(sys.argv[2]))");
+            publish.ArgumentList.Add(replacement);
+            publish.ArgumentList.Add(audioPath);
+            using var publishing = System.Diagnostics.Process.Start(publish)
+                ?? throw new InvalidOperationException("Could not launch the isolated audio publisher.");
+            await publishing.WaitForExitAsync();
+            Require(publishing.ExitCode == 0 && File.ReadAllBytes(audioPath)[0] == 4
+                    && _libraryRecording is not null
+                    && RandomAccess.GetLength(_libraryRecording.SafeFileHandle) == 3
                     && ReferenceEquals(_libraryMediaPlayer.Source, playbackSource),
                 "Publishing an updated day interrupted the selected recording.");
             // Exercise the real event drain: completing acquisition must not
@@ -339,16 +360,7 @@ public sealed partial class MainWindow
             Directory.CreateDirectory(Path.GetDirectoryName(transcriptPath)!);
             await File.WriteAllTextAsync(transcriptPath,
                 "{\"segments\":[{\"start\":0,\"end\":1,\"text\":\"Retained dispatch.\"}]}");
-            var importInfo = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = _worker.IsBundledRuntime ? WorkerClient.BundledPythonPath
-                    : Environment.GetEnvironmentVariable("BROADCASTIFY_PYTHON")
-                        ?? (File.Exists(Path.Combine(_worker.RepositoryRoot, ".venv", "Scripts", "python.exe"))
-                            ? Path.Combine(_worker.RepositoryRoot, ".venv", "Scripts", "python.exe") : "python.exe"),
-                WorkingDirectory = _worker.RepositoryRoot,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
+            var importInfo = OfflinePython();
             foreach (var argument in new[] { "-c",
                 "import sys; from datetime import date; from broadcastify_cli.storage import AnalysisStore; "
                     + "from broadcastify_cli.analysis import PROMPT_VERSION; "

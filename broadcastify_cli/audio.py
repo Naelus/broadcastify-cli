@@ -486,6 +486,40 @@ def _write_manifest_payload(manifest_path: Path, payload: dict[str, object]) -> 
     os.replace(partial, manifest_path)
 
 
+def _replace_shared_recording(partial: Path, output: Path) -> bool:
+    """Publish to a delete-shared Windows path without closing a listener's handle."""
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    # MoveFileEx (os.replace) rejects an open destination even if the reader
+    # granted FILE_SHARE_DELETE. FileRenameInfoEx can atomically switch names;
+    # it still respects non-sharing readers and never unlinks the target first.
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID,
+                       wt.DWORD, wt.DWORD, wt.HANDLE]
+    create.restype = wt.HANDLE
+    rename = kernel.SetFileInformationByHandle
+    rename.argtypes = [wt.HANDLE, ct.c_int, wt.LPVOID, wt.DWORD]
+    rename.restype = wt.BOOL
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    target = os.path.abspath(output).encode("utf-16-le")
+
+    class RenameInfo(ct.Structure):
+        _fields_ = [("flags", wt.DWORD), ("root", wt.HANDLE), ("size", wt.DWORD),
+                    ("name", ct.c_char * (len(target) + 2))]
+
+    info = RenameInfo(0x1 | 0x2, None, len(target))  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+    ct.memmove(ct.addressof(info) + RenameInfo.name.offset, target, len(target))
+    handle = create(str(partial), 0x10000, 7, None, 3, 0, None)  # DELETE, share all, OPEN_EXISTING
+    if handle in (None, wt.HANDLE(-1).value):
+        return False
+    try:
+        return bool(rename(handle, 22, ct.byref(info), ct.sizeof(info)))  # FileRenameInfoEx
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _publish_combined_audio(partial: Path, output: Path) -> None:
     """Atomically publish a refreshed recording after short-lived readers close."""
 
@@ -494,6 +528,9 @@ def _publish_combined_audio(partial: Path, output: Path) -> None:
             os.replace(partial, output)
             return
         except PermissionError as exc:
+            if (os.name == "nt" and getattr(exc, "winerror", None) in (5, 32)
+                    and _replace_shared_recording(partial, output)):
+                return
             if attempt + 1 >= COMBINED_PUBLISH_ATTEMPTS:
                 raise AudioCombineError(
                     "The existing combined recording is still open in another "
