@@ -22,7 +22,8 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # CPython 3.12.10 has an official setup-python build for 24.04, not 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       commit: ${{ steps.release.outputs.commit }}
@@ -74,7 +75,7 @@ jobs:
 
   publish:
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Check out the verified commit

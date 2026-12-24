@@ -86,6 +86,7 @@ public sealed partial class MainWindow : Window
     private MediaPlayer _incidentMediaPlayer = new();
     private MediaPlayer _areaStoryMediaPlayer = new();
     private MediaPlayer _libraryMediaPlayer = new();
+    private FileStream? _libraryRecording;
     private bool _mediaPlayersAttached = true;
     private IncidentClip? _pendingIncidentClip;
     private LibraryDay? _selectedLibraryDay;
@@ -4585,12 +4586,21 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ClearLibraryRecording()
+    {
+        var source = _libraryMediaPlayer.Source as MediaSource;
+        _libraryMediaPlayer.Pause();
+        _libraryMediaPlayer.Source = null;
+        source?.Dispose();
+        _libraryRecording?.Dispose();
+        _libraryRecording = null;
+    }
+
     private int ShowLibraryDetails(LibraryDay? day)
     {
         _selectedLibraryDay = day;
         var selectionVersion = ++_librarySelectionVersion;
-        _libraryMediaPlayer.Pause();
-        _libraryMediaPlayer.Source = null;
+        ClearLibraryRecording();
 
         LibraryDetailEmptyPanel.Visibility = day is null ? Visibility.Visible : Visibility.Collapsed;
         LibraryDetailPanel.Visibility = day is null ? Visibility.Collapsed : Visibility.Visible;
@@ -4709,8 +4719,22 @@ public sealed partial class MainWindow : Window
         {
             LibraryAudioStatusText.Text = "Combined day recording — use the transport controls to listen locally.";
             LibraryAudioPlayer.IsEnabled = true;
-            _libraryMediaPlayer.Source = MediaSource.CreateFromUri(
-                new Uri(Path.GetFullPath(day.CombinedPath)));
+            // A file URI lets Media Foundation deny rename even while paused.
+            // Play the selected revision by handle so a background publish can
+            // replace its path without changing the bytes under the listener.
+            try
+            {
+                _libraryRecording = File.Open(day.CombinedPath, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Delete);
+                _libraryMediaPlayer.Source = MediaSource.CreateFromStream(
+                    _libraryRecording.AsRandomAccessStream(), "audio/mpeg");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or COMException)
+            {
+                ClearLibraryRecording();
+                LibraryAudioPlayer.IsEnabled = false;
+                LibraryAudioStatusText.Text = "Recording unavailable. Reselect this day to retry playback.";
+            }
         }
         else
         {
@@ -6585,8 +6609,6 @@ public sealed partial class MainWindow : Window
         var hadMediaSource = _libraryMediaPlayer.Source is not null
             || _incidentMediaPlayer.Source is not null
             || _areaStoryMediaPlayer.Source is not null;
-        _libraryMediaPlayer.Pause();
-        _libraryMediaPlayer.Source = null;
         _incidentMediaPlayer.Pause();
         _incidentMediaPlayer.Source = null;
         _areaStoryMediaPlayer.Pause();
@@ -6617,6 +6639,7 @@ public sealed partial class MainWindow : Window
 
     private void ReleaseMediaPlayerInstances(bool recreate)
     {
+        ClearLibraryRecording();
         LibraryAudioPlayer.SetMediaPlayer(null);
         IncidentPlayer.SetMediaPlayer(null);
         AreaStoryPlayer.SetMediaPlayer(null);

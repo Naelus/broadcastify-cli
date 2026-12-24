@@ -249,8 +249,9 @@ public sealed partial class MainWindow
                     && _visibleLibraryDays[0].HasCombined,
                 "The timer callback did not discover persisted progress during an active pipeline.");
 
-            var playbackSource = Windows.Media.Core.MediaSource.CreateFromUri(new Uri(audioPath));
-            _libraryMediaPlayer.Source = playbackSource;
+            ShowLibraryDetails(_visibleLibraryDays[0]);
+            var playbackSource = _libraryMediaPlayer.Source;
+            Require(playbackSource is not null, "Library selection did not attach the retained recording.");
             var selectedDay = _selectedLibraryDay;
             var firstRefresh = RefreshVisibleStatusAsync();
             var overlappingRefresh = RefreshVisibleStatusAsync();
@@ -267,6 +268,12 @@ public sealed partial class MainWindow
                     && ReferenceEquals(_libraryMediaPlayer.Source, playbackSource)
                     && ReferenceEquals(_selectedLibraryDay, selectedDay),
                 "Review did not refresh the whole queue without replacing playback selection.");
+            var replacement = audioPath + ".part";
+            await File.WriteAllBytesAsync(replacement, [4, 5, 6]);
+            File.Move(replacement, audioPath, overwrite: true);
+            Require(File.ReadAllBytes(audioPath)[0] == 4
+                    && ReferenceEquals(_libraryMediaPlayer.Source, playbackSource),
+                "Publishing an updated day interrupted the selected recording.");
             // Exercise the real event drain: completing acquisition must not
             // leave a full bar when a day's analysis starts.
             using (var progress = JsonDocument.Parse("{\"type\":\"complete\"}")) HandleWorkerMessage(progress.RootElement);
@@ -280,7 +287,7 @@ public sealed partial class MainWindow
             // refresh before the next retained-file transition is written.
             ReviewPage.Visibility = Visibility.Collapsed;
             LibraryPage.Visibility = Visibility.Visible;
-            _libraryMediaPlayer.Source = null;
+            ClearLibraryRecording();
             var emptyDirectory = Path.Combine(libraryRoot, "999992", "20260102");
             Directory.CreateDirectory(emptyDirectory);
             await File.WriteAllTextAsync(Path.Combine(emptyDirectory, ".broadcastify-archive-complete.json"),
@@ -447,7 +454,7 @@ public sealed partial class MainWindow
         {
             _pipelineCancellation = null;
             _worker = null;
-            _libraryMediaPlayer.Source = null;
+            ClearLibraryRecording();
             _libraryDays.Clear();
             _visibleLibraryDays.Clear();
             _libraryFeeds.Clear();
