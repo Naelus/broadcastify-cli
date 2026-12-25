@@ -1,5 +1,5 @@
 from __future__ import annotations
-from .workflow_eta import measure
+from .workflow_eta import generation_speed, gpu_sample, measure
 
 import hashlib
 import json
@@ -1319,6 +1319,17 @@ class LlamaServerProcess:
                 self.process.kill()
                 self.process.wait(timeout=10)
         self._close_log()
+        self._owns_process = False
+        self.process = None
+
+    def restart_owned(self) -> None:
+        if not self._owns_process:
+            raise LlamaServerError("Not restarting an externally managed local server.")
+        previous = self.effective_model
+        self.stop()
+        self.start()
+        if not self._owns_process or self.effective_model != previous:
+            raise LlamaServerError("The local analysis server changed during recovery; retained checkpoints are safe.")
 
     def _close_log(self) -> None:
         if self._log_handle is not None:
@@ -1332,10 +1343,75 @@ class LlamaCppClient:
         base_url: str = "http://127.0.0.1:8088/v1",
         model: str = DEFAULT_LLM_MODEL,
         timeout: float = 600.0,
+        server: LlamaServerProcess | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self._server = server
+        self._restarted = False
+        self._slow = False
+        self._baseline: float | None = None
+        self._generation_seconds = 0.0
+        self.runtime_progress: Callable[[str], None] = lambda _: None
+
+    def _diagnose(self, detail: str) -> None:
+        gpu = gpu_sample()
+        if gpu:
+            detail += (f" GPU {gpu['load_pct']}% busy, {gpu['free_mib']}/"
+                       f"{gpu['total_mib']} MiB free.")
+        self.runtime_progress(detail)
+
+    def _generate(self, payload: dict[str, Any], checkpointed: bool) -> requests.Response:
+        """A learned read deadline only for owned, checkpointed local jobs."""
+        server = self._server
+        managed = bool(checkpointed and server and server._owns_process and server.device != "cpu")
+        endpoint = f"{self.base_url}/chat/completions"
+        if not managed:
+            return requests.post(endpoint, json=payload, timeout=self.timeout)
+        assert server is not None
+        if self._baseline is None:
+            self._baseline = generation_speed()
+        if self._slow and not self._restarted:
+            self._restarted = True
+            self.runtime_progress("Reloading the local model after slow output; keeping completed work.")
+            server.restart_owned()
+        deadline = self.timeout
+        if not self._restarted and self._baseline >= 35:
+            # Allow prefill and a *full* output budget well below learned speed.
+            deadline = min(deadline, max(90, 25 + 1.6 * payload["max_tokens"] / self._baseline))
+        started = time.monotonic()
+        try:
+            response = requests.post(endpoint, json=payload, timeout=deadline)
+        except requests.ReadTimeout:
+            if self._restarted or deadline >= self.timeout:
+                raise
+            self._diagnose(f"Local generation stalled for {deadline:.0f}s. Reloading once for the unfinished request.")
+            self._restarted = True
+            server.restart_owned()
+            started = time.monotonic()
+            response = requests.post(endpoint, json=payload, timeout=self.timeout)
+        self._generation_seconds = time.monotonic() - started
+        return response
+
+    def _record_generation(self, value: dict) -> None:
+        timings = value.get("timings") or {}
+        try:
+            tokens = int(timings.get("predicted_n") or (value.get("usage") or {}).get("completion_tokens", 0))
+            seconds = float(timings.get("predicted_ms") or 0) / 1000 or self._generation_seconds
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            return
+        if not 0 < tokens <= 16384 or not 0 < seconds <= 86400:
+            return
+        speed = tokens / seconds
+        message = f"Local analysis: {tokens} output tokens, {speed:.1f} tokens/s."
+        if tokens >= 128:
+            generation_speed(tokens, seconds)
+        if self._baseline and seconds >= 30 and speed < self._baseline / 4:
+            self._slow = True
+            self._diagnose(message + f" Recent median: {self._baseline:.1f} tokens/s.")
+        else:
+            self.runtime_progress(message)
 
     def prompt_tokens(self, text: str) -> int:
         """Use the loaded model's tokenizer; never probe an external endpoint."""
@@ -1441,9 +1517,7 @@ class LlamaCppClient:
             },
         }
         for attempt in range(4):
-            response = requests.post(
-                f"{self.base_url}/chat/completions", json=payload, timeout=self.timeout
-            )
+            response = self._generate(payload, recoverable)
             if (
                 payload.get("response_format", {}).get("type") == "json_schema"
                 and self._schema_response_failed(response)
@@ -1453,11 +1527,11 @@ class LlamaCppClient:
                 # return HTTP 500 when a JSON-schema grammar exceeds their
                 # parser limits, so retry only recognized schema/parser errors.
                 payload["response_format"] = {"type": "json_object"}
-                response = requests.post(
-                    f"{self.base_url}/chat/completions", json=payload, timeout=self.timeout
-                )
+                response = self._generate(payload, recoverable)
             self._raise_for_status(response)
             value = response.json()
+            if recoverable and self._generation_seconds > 0:
+                self._record_generation(value)
             choice = value["choices"][0]
             if recoverable and choice.get("finish_reason") == "length":
                 raise LlamaServerError("Local model returned invalid JSON (finish_reason=length)")
@@ -1685,6 +1759,8 @@ class IncidentAnalyzer:
         self.prompt_version = prompt_version
         self.progress = progress or (lambda _message: None)
         self.on_progress = on_progress or (lambda _value: None)
+        if isinstance(client, LlamaCppClient):
+            client.runtime_progress = self.progress
 
     @staticmethod
     def _subdivide_window(

@@ -259,6 +259,7 @@ def open_analysis_client(
                 base_url=server.base_url,
                 model=server.effective_model,
                 timeout=config.timeout,
+                server=server,
             )
         return
     if config.provider == "openai-responses":

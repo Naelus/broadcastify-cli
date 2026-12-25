@@ -353,6 +353,51 @@ class FakeResponse:
             raise RuntimeError(f"HTTP {self.status_code}")
 
 
+def test_owned_model_recovers_only_unfinished_window_and_keeps_slow_valid_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from broadcastify_cli.workflow_eta import generation_speed, workflow_scope
+
+    day = date(2026, 1, 3)
+    transcript = tmp_path / "two-windows.json"
+    transcript.write_text(json.dumps({"model": "test", "segments": [
+        {"start": 0, "end": 5, "text": "First routine check."},
+        {"start": 10000, "end": 10005, "text": "Second routine check."},
+    ]}), encoding="utf-8")
+    calls, alerts, restarts = [], [], []
+    server = LlamaServerProcess()
+    server._owns_process = True
+    monkeypatch.setattr(server, "restart_owned", lambda: restarts.append(len(calls)))
+    monkeypatch.setattr("broadcastify_cli.analysis.gpu_sample",
+                        lambda: {"free_mib": 2000, "total_mib": 24576, "load_pct": 92})
+
+    def post(_url, *, json, timeout):
+        calls.append("First" if "First routine" in json["messages"][1]["content"] else "Second")
+        if len(calls) == 2:
+            assert store.stats()["analysis_window_checkpoints"] == 1
+            assert 90 <= timeout < 200
+            raise requests.ReadTimeout()
+        return FakeResponse(200, {"choices": [{"message": {"content": '{"incidents":[]}'}}],
+                                  "timings": {"predicted_n": 500,
+                                              "predicted_ms": 8000 if len(calls) == 1 else 120000}})
+
+    monkeypatch.setattr(requests, "post", post)
+
+    @workflow_scope
+    def analyze(settings):
+        for seconds in (9, 10, 11):
+            generation_speed(650, seconds)
+        analyzer = IncidentAnalyzer(store, LlamaCppClient(server=server), progress=alerts.append)
+        return analyzer.analyze_day("90001", day)
+
+    with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
+        store.import_transcript("90001", day, transcript)
+        result = analyze({"output_dir": str(tmp_path)})
+        assert result["windows"] == 2 and store.stats()["analysis_window_checkpoints"] == 2
+    assert calls == ["First", "Second", "Second"] and restarts == [2]
+    assert any("2000/24576 MiB" in message for message in alerts)
+
+
 def test_llama_json_retries_schema_parser_500_as_json_object(monkeypatch) -> None:
     calls: list[dict[str, object]] = []
     responses = [

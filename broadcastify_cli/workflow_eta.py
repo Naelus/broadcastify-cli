@@ -75,7 +75,7 @@ def profile_key(stage, settings):
     # endpoint addresses are retained: only this one-way identity is stored.
     from .analysis import PROMPT_VERSION
     values = [platform.node(), platform.machine()]
-    if stage in {"analysis_setup", "analysis", "summary"}:
+    if stage in {"analysis_setup", "analysis", "summary", "generation"}:
         from .analysis_providers import AnalysisProviderConfig
         # `model` in a catch-up profile selects ASR, not the language model.
         provider = AnalysisProviderConfig.from_mapping({k:v for k,v in settings.items() if k != "model"})
@@ -114,6 +114,30 @@ class TimingStore:
         center = statistics.median(rates)
         # An interval, not a promise. One sample gets a deliberately wider band.
         return (min(min(rates),center*.65), max(max(rates),center*(2 if len(rates)<3 else 1.4)), len(rates))
+
+
+def generation_speed(tokens: int = 0, seconds: float = 0) -> float:
+    """Learn per-host/model output speed, separate from saved window ETA samples."""
+    scope = _scope.get()
+    if scope is None:
+        return 0
+    root, settings = scope
+    try:
+        store = TimingStore(root)
+        profile = profile_key("generation", settings)
+        if tokens >= 128 and seconds > 0:
+            store.sample("generation", profile, tokens, seconds)
+            return 0
+        with store.connect() as c:
+            rows = c.execute(
+                "SELECT units/seconds FROM workflow_timings WHERE stage='generation' "
+                "AND profile=? AND measured>? ORDER BY measured DESC LIMIT 12",
+                (profile, time.time() - 30 * 86400),
+            ).fetchall()
+        rates = [v for (v,) in rows if v and 0 < v < 10000]
+        return statistics.median(rates) if len(rates) >= 3 else 0
+    except (OSError, sqlite3.Error, ValueError):
+        return 0
 
 
 def workflow_scope(function):
