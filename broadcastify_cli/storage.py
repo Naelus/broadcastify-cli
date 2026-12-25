@@ -801,13 +801,15 @@ class AnalysisStore:
         *,
         now: datetime | None = None,
         output_dir: str | Path | None = None,
+        ready_feed: str = "",
     ) -> dict[str, Any] | None:
         current = self._aware_local(now)
         current_utc = current.astimezone(timezone.utc)
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             rows = self.connection.execute(
-                "SELECT * FROM feed_schedules ORDER BY run_time_local, id"
+                "SELECT * FROM feed_schedules WHERE (?='' OR feed_id=?) "
+                "ORDER BY last_finished_at, run_time_local, id", (ready_feed, ready_feed)
             ).fetchall()
             selected = next(
                 (

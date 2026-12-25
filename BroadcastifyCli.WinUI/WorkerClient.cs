@@ -1172,11 +1172,12 @@ internal sealed partial class WorkerClient
     }
 
     public async Task<FeedSchedule?> ClaimDueFeedScheduleAsync(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string readyFeed = "")
     {
         FeedSchedule? schedule = null;
         await RunWorkerAsync(
-            ["-m", "broadcastify_cli.worker", "claim-due-schedule"],
+            readyFeed.Length == 0 ? ["-m", "broadcastify_cli.worker", "claim-due-schedule"]
+                : ["-m", "broadcastify_cli.worker", "claim-due-schedule", "--ready-feed", readyFeed],
             null,
             message =>
             {

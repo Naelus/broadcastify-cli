@@ -96,6 +96,61 @@ def _capacity(status: dict) -> float:
     return 0
 
 
+def _poll(session: Any, endpoint: str, digest: str, *, probe: bool = False) -> dict:
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid clip ID.")
+    with session.get(endpoint + digest + ("?ready=1" if probe else ""),
+                     timeout=(0.5, 1) if probe else (1, 3), allow_redirects=False,
+                     stream=True) as response:
+        limit = 2048 if probe else 8_000_000
+        if response.status_code != 200 or not 0 < int(response.headers.get("Content-Length", 0)) <= limit:
+            raise ValueError("Unavailable worker.")
+        data = response.json()
+        if not isinstance(data, dict) or data.get("profile") != PROFILE or data.get("sha256") != digest:
+            raise ValueError("Unpaired worker.")
+        return data
+
+
+def ready_day(root: Path, jobs: list[dict], url: str, key: str) -> tuple[str, str]:
+    """A local scheduler hint only. Never claim work or accept labels from a probe."""
+    import requests
+    from .lan_sync import normalize_peer_url
+
+    if not url:
+        return "", ""
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            if key:
+                session.headers["X-Radio-Archive-LAN-Key"] = key
+            checked = 0
+            for row in jobs:
+                if (row.get("owner") != "desktop" or row.get("status") != "waiting_processing"
+                        or row.get("control")):
+                    continue
+                scope = row.get("scope") or {}
+                feed, date = str(scope.get("feed_id")), str(scope.get("start_date"))
+                if (not re.fullmatch(r"[0-9]+", feed) or date != scope.get("end_date")
+                        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date)):
+                    continue
+                day = date.replace("-", "")
+                audio = root / feed / day / f"combined_{feed}_{day}.mp3"
+                if audio.resolve() != audio or _marker(audio).resolve() != _marker(audio):
+                    continue
+                job = pending(audio)
+                if not job:
+                    continue
+                result = _poll(session, normalize_peer_url(url) + ROUTE, job["sha256"], probe=True)
+                if result["state"] in {"complete", "failed"}:
+                    return feed, date
+                checked += 1
+                if checked == 2:  # the bounded NAS pair
+                    break
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, requests.RequestException):
+        pass  # Normal scheduler retry/overflow remains authoritative.
+    return "", ""
+
+
 def offer(audio: Path, checker: Any, url: str, key: str, *,
           collect_digest: str = "") -> PreparedSpeakers | str | None:
     """One short poll or transfer. Never hold a scheduling turn for inference."""
@@ -117,14 +172,7 @@ def offer(audio: Path, checker: Any, url: str, key: str, *,
                 session.headers["X-Radio-Archive-LAN-Key"] = key
 
             def poll(digest: str) -> dict:
-                with session.get(endpoint + digest, timeout=(1, 3), allow_redirects=False,
-                                 stream=True) as response:
-                    if response.status_code != 200 or not 0 < int(response.headers.get("Content-Length", 0)) <= 8_000_000:
-                        raise ValueError("Unavailable worker.")
-                    data = response.json()
-                    if data["profile"] != PROFILE or data["sha256"] != digest:
-                        raise ValueError("Unpaired worker.")
-                    return data
+                return _poll(session, endpoint, digest)
 
             if job:
                 if not re.fullmatch(r"[0-9a-f]{64}", job["sha256"]):
@@ -135,7 +183,17 @@ def offer(audio: Path, checker: Any, url: str, key: str, *,
                 if result["state"] == "complete" and job["audio"] == stable_file_sha256(audio):
                     return _verified_result(result, job)
                 return None
-            capacity = _capacity(poll("0" * 64))
+            slot = poll("0" * 64)
+            capacity = _capacity(slot)
+            # Prefer the low-power worker when free. If a second clip would
+            # queue behind substantial work, use idle CUDA before uploading.
+            # Never migrate a clip already offered, even after a restart.
+            if (slot["state"] == "busy" and slot.get("wait_seconds", 0) >= 60
+                    and checker.diarization_device in {"auto", "cuda"}):
+                from .workflow_eta import gpu_sample
+                gpu = gpu_sample(checker.device_index)
+                if gpu and gpu["load_pct"] < 35 and gpu["free_mib"] >= 8192:
+                    return None
             if not capacity:
                 return None
             signature = _combined_source_signature(audio)
@@ -161,6 +219,7 @@ def offer(audio: Path, checker: Any, url: str, key: str, *,
                     duration = _duration(f.read(26))
                 job = dict(sha256=digest, audio=stable_file_sha256(audio), offset=offset,
                            stamp=[stamp.st_size, stamp.st_mtime_ns], duration=duration,
+                           worker_rate=slot.get("worker_rate"), queue_wait=slot.get("wait_seconds", 0),
                            started=time.time(), state="running")
                 if job["stamp"] != [audio.stat().st_size, audio.stat().st_mtime_ns]:
                     return None
@@ -208,14 +267,27 @@ def _duration(header: bytes) -> float:
     return duration
 
 
-def status(root: Path, digest: str) -> dict[str, Any]:
+def status(root: Path, digest: str, *, probe: bool = False) -> dict[str, Any]:
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Invalid clip ID.")
     result = root / f"{digest}.json"
+    if probe:
+        # Publication is atomic. The consumer still retrieves and validates the
+        # full result (including terminal failures) before deciding on overflow.
+        return {"profile": PROFILE, "sha256": digest,
+                "state": "complete" if result.is_file() and not result.is_symlink() else "running"}
     if result.is_file() and not result.is_symlink():
         return json.loads(result.read_bytes())
     heartbeat = root / "heartbeat"
     info: dict[str, Any] = {"state": "available", "profile": PROFILE, "sha256": digest}
+    speed = root / "speed"
+    if speed.is_file() and not speed.is_symlink():
+        try:
+            rate = float(json.loads(speed.read_bytes())["seconds_per_audio_second"])
+            if 0 < rate < 1:
+                info["worker_rate"] = rate
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
     if not heartbeat.exists() or time.time() - heartbeat.stat().st_mtime > 45:
         info["state"] = "offline"
     elif clips := list(root.glob("*.flac")):
@@ -229,7 +301,11 @@ def status(root: Path, digest: str) -> dict[str, Any]:
                 active = clips[0]
                 if not active.is_symlink() and 0 <= time.time() - active.stat().st_mtime < MAX_WAIT:
                     with active.open("rb") as src:
-                        info["queue_seconds"] = MAX_PAIR_SECONDS - _duration(src.read(26))
+                        seconds = _duration(src.read(26))
+                    info["queue_seconds"] = MAX_PAIR_SECONDS - seconds
+                    if "worker_rate" in info:
+                        age = time.time() - active.stat().st_mtime
+                        info["wait_seconds"] = max(0, round(seconds * info["worker_rate"] - age))
             except (OSError, ValueError):
                 # Occupied or changing under us: prefer desktop overflow.
                 pass
@@ -402,6 +478,11 @@ def run_worker(root: Path) -> None:
                           turns=[asdict(turn) for turn in turns],
                           elapsed=round(time.monotonic() - started, 2))
             _write(target, result)
+            if duration >= 60:
+                try:
+                    _write(root / "speed", {"seconds_per_audio_second": result["elapsed"] / duration})
+                except OSError:
+                    pass  # Timing cannot invalidate an already delivered result.
             print(f"Completed {duration:.1f}s in {result['elapsed']}s ({len(turns)} turns)", flush=True)
         except Exception as exc:
             print(f"Desktop fallback: {type(exc).__name__}", flush=True)

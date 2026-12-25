@@ -378,11 +378,31 @@ def create_lan_node_server(
                     {"protocol": LAN_PROTOCOL, "library": library},
                 )
                 return
+            if parsed.path == "/api/lan/v1/jobs/speakers-ready":
+                self._authorize()
+                if job_manager is None or not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                    raise PermissionError("Only the local scheduler checks pending speaker work.")
+                from .nas_speech import ready_day
+                waiting = [
+                    row for row in job_manager.shared.records(include_history=False)
+                    if row["status"] == "waiting_processing" and row.get("owner") == "desktop"
+                    and job_manager.shared.request(row["id"]).get("schedule_owned")
+                ]
+                feed, day = ready_day(catalog.output_dir, waiting,
+                                      os.getenv("BROADCASTIFY_PRIMARY_URL", ""), catalog.sync_key)
+                self._json(HTTPStatus.OK, {"protocol": LAN_PROTOCOL, "feed_id": feed, "day": day})
+                return
             if parsed.path == "/api/lan/v1/jobs/active":
                 self._authorize()
                 if job_manager is None:
                     raise FileNotFoundError
-                self._json(HTTPStatus.OK, {"protocol": LAN_PROTOCOL, "jobs": job_manager.list(active_only=True)})
+                self._json(HTTPStatus.OK, {
+                    "protocol": LAN_PROTOCOL, "jobs": job_manager.list(active_only=True),
+                    "waiting_speakers": any(
+                        r.get("owner") == "desktop" and r["status"] == "waiting_processing"
+                        for r in job_manager.shared.records(include_history=False)
+                    ),
+                })
                 return
             if parsed.path == "/api/lan/v1/jobs":
                 self._authorize()

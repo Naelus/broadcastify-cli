@@ -2647,7 +2647,7 @@ def create_server(
         def _get(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path.startswith(nas_speech.ROUTE):
-                self._speaker_request(parsed.path, upload=False)
+                self._speaker_request(parsed.path, upload=False, probe=parsed.query == "ready=1")
                 return
             if parsed.path.startswith("/preview/"):
                 key = parsed.path.removeprefix("/preview/").strip("/")
@@ -3811,7 +3811,7 @@ def create_server(
             if origin and origin not in expected_origins:
                 raise WebRequestError(HTTPStatus.FORBIDDEN, "Cross-origin local actions are blocked.")
 
-        def _speaker_request(self, path: str, *, upload: bool) -> None:
+        def _speaker_request(self, path: str, *, upload: bool, probe: bool = False) -> None:
             self._require_lan_access()
             configured = speaker_spool
             client = state.master_client
@@ -3833,7 +3833,7 @@ def create_server(
                         spool, digest, self.rfile, int(self.headers.get("Content-Length", "0"))
                     )
                 else:
-                    result = nas_speech.status(spool, digest)
+                    result = nas_speech.status(spool, digest, probe=probe)
             except ValueError:
                 raise WebRequestError(HTTPStatus.BAD_REQUEST, "Invalid speech request.") from None
             self._json(HTTPStatus.OK, result)

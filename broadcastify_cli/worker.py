@@ -603,7 +603,7 @@ def _check_schedule_sources(schedule: dict[str, Any], followed: list[dict[str, A
     schedule["verified_history"] = fresh(schedule["feed_id"], start, today - timedelta(days=3))
 
 
-def claim_due_feed_schedule() -> int:
+def claim_due_feed_schedule(ready_feed: str = "") -> int:
     library_root = str(os.getenv("BROADCASTIFY_LIBRARY_ROOT") or "").strip()
     with AnalysisStore(DEFAULT_DATABASE) as store:
         role = (
@@ -614,15 +614,15 @@ def claim_due_feed_schedule() -> int:
                 os.getenv("BROADCASTIFY_LAN_ROLE") or "master"
             )
         )
-        if library_root and role == "master":
+        if library_root and role == "master" and not ready_feed:
             with PipelineSyncStore(library_root) as pipeline:
                 for request in pipeline.pending_requests():
                     store.merge_pipeline_request(request)
                     pipeline.mark_scheduled(int(request["id"]))
         schedule = store.claim_due_feed_schedule(
-            output_dir=library_root or None,
+            output_dir=library_root or None, ready_feed=ready_feed,
         )
-        if schedule:
+        if schedule and not ready_feed:
             _check_schedule_sources(schedule, store.list_feed_schedules())
     emit(
         {
@@ -2288,7 +2288,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("install-managed-runtime")
     subparsers.add_parser("schedules")
     subparsers.add_parser("save-schedule")
-    subparsers.add_parser("claim-due-schedule")
+    subparsers.add_parser("claim-due-schedule").add_argument("--ready-feed", default="")
     subparsers.add_parser("finish-schedule")
     subparsers.add_parser("delete-schedule")
     subparsers.add_parser("recover-schedules")
@@ -2459,7 +2459,7 @@ def main() -> int:
         if arguments.command == "save-schedule":
             return save_feed_schedule()
         if arguments.command == "claim-due-schedule":
-            return claim_due_feed_schedule()
+            return claim_due_feed_schedule(arguments.ready_feed)
         if arguments.command == "finish-schedule":
             return finish_feed_schedule()
         if arguments.command == "delete-schedule":

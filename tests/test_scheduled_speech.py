@@ -14,11 +14,11 @@ from broadcastify_cli.transcription import LocalTranscriber, SpeakerTurn
 from broadcastify_cli.web_app import create_server
 
 
-def recording(day: Path, blocks: int) -> Path:
+def recording(day: Path, blocks: int, suffix: str = ".flac") -> Path:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         pytest.skip("Real lossless boundary needs FFmpeg")
-    path = day / "combined_90001_20260303.flac"
+    path = day / ("combined_90001_20260303" + suffix)
     subprocess.run([
         ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=sample_rate=16000:channel_layout=mono",
         "-t", str(300 * blocks), str(path),
@@ -155,7 +155,12 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
     thread.start()
     url = f"http://127.0.0.1:{server.server_port}"
-    audio = recording(tmp_path, 1)
+    day = tmp_path / "90001" / "20260303"
+    day.mkdir(parents=True)
+    audio = recording(day, 1, ".mp3")
+    waiting = [{"owner": "desktop", "status": "waiting_processing", "scope": {
+        "feed_id": "90001", "start_date": "2026-03-03", "end_date": "2026-03-03",
+    }}]
     def checker_for(model="turbo"):
         return LocalTranscriber(model_name=model, asr_engine="faster-whisper", diarize=True,
                                 min_speakers=2, max_speakers=8, load_models=False)
@@ -168,6 +173,7 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
             }, timeout=2)
             assert response.status_code == 403
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
+        assert nas_speech.ready_day(tmp_path, waiting, url, "test") == ("", "")
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
         # A worker can exit after Whisper completes, before NAS inference does.
         # A fresh process must recover only these words without loading Whisper.
@@ -180,8 +186,8 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
         job = nas_speech.pending(audio)
         assert checker.stage_words(audio, job, lambda: model)
         assert words_path(audio).exists()
-        assert not list((tmp_path / "transcripts").glob("*.json"))
-        assert not list((tmp_path / "transcripts").glob("*.txt"))
+        assert not list((day / "transcripts").glob("*.json"))
+        assert not list((day / "transcripts").glob("*.txt"))
         checker = checker_for()
         assert not checker.stage_words(audio, job, lambda: pytest.fail("Recognized the same audio twice"))
         [clip] = list(spool.glob("*.flac"))
@@ -191,7 +197,14 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
         monkeypatch.setattr(nas_speech, "MAX_PAIR_SECONDS", 899)
         assert nas_speech.offer(queued, checker, url, "test") is None
         monkeypatch.setattr(nas_speech, "MAX_PAIR_SECONDS", 900)
+        (spool / "speed").write_text('{"seconds_per_audio_second":0.4}', encoding="utf-8")
+        gpu = {"free_mib": 16000, "load_pct": 3}
+        monkeypatch.setattr("broadcastify_cli.workflow_eta.gpu_sample", lambda index: gpu)
+        assert nas_speech.offer(queued, checker, url, "test") is None
+        assert len(list(spool.glob("*.flac"))) == 1
+        gpu["free_mib"] = 3000
         assert nas_speech.offer(queued, checker, url, "test") == "pending"
+        gpu["free_mib"] = 16000
         assert nas_speech.offer(queued, checker, url, "test") == "pending"
         overflow = tmp_path / "overflow"
         overflow.mkdir()
@@ -204,9 +217,11 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
                       duration=300, elapsed=50, turns=[dict(start=1, end=2, speaker="SPEAKER_01")])
         clip.with_suffix(".json").write_text(json.dumps(result), encoding="utf-8")
         assert nas_speech.offer(audio, checker, url, "test") is None
-        assert not list((tmp_path / "transcripts").glob("*.json"))
+        assert not list((day / "transcripts").glob("*.json"))
         result["sha256"] = clip.stem
         clip.with_suffix(".json").write_text(json.dumps(result), encoding="utf-8")
+        assert nas_speech.ready_day(tmp_path, waiting, url, "test") == ("90001", "2026-03-03")
+        assert nas_speech.ready_day(tmp_path, [{**waiting[0], "control": "pause"}], url, "test") == ("", "")
         prepared = nas_speech.offer(audio, checker, url, "test")
         assert prepared.turns == [SpeakerTurn(1, 2, "SPEAKER_01")]
         assert checker_for("small").finish_staged(audio, prepared) is None

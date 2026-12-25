@@ -8,17 +8,20 @@ namespace BroadcastifyCli.WinUI;
 internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings settings)
 {
     private bool _userCanceled;
+    internal bool WatchSpeakers { get; private set; }
 
-    internal async Task CheckOnceAsync(CancellationToken token)
+    internal async Task CheckOnceAsync(CancellationToken token, string readyFeed = "", string readyDay = "")
     {
         var jobs = await worker.SharedJobsRequestAsync("/active");
+        WatchSpeakers = settings.NasSpeakerEnabled &&
+            jobs.TryGetProperty("waiting_speakers", out var waiting) && waiting.GetBoolean();
         var active = jobs.GetProperty("jobs").EnumerateArray();
         if (active.Any(row => row.GetProperty("status").GetString() is
             "paused" or "queued" or "running" or "pausing" or "canceling"))
         {
             // A user or follower owns the model. Only run the source producer;
             // never race a foreground download, even on a different account.
-            if (!active.Any(row => row.GetProperty("status").GetString() == "running"
+            if (readyFeed.Length == 0 && !active.Any(row => row.GetProperty("status").GetString() == "running"
                 && row.GetProperty("mode").GetString() == "downloads"))
                 await AcquireQueuedLibraryAsync(token);
             return;
@@ -26,14 +29,22 @@ internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings
         token.ThrowIfCancellationRequested();
         // Don't cancel in the middle of the SQLite claim. Always settle its
         // exact ID, even if Pause/Quit arrived while the worker was claiming.
-        var schedule = await worker.ClaimDueFeedScheduleAsync(CancellationToken.None);
-        if (schedule is null) return;
+        var schedule = await worker.ClaimDueFeedScheduleAsync(CancellationToken.None, readyFeed);
+        if (schedule is null)
+        {
+            if (readyFeed.Length > 0) WatchSpeakers = false;
+            return;
+        }
         FeedScheduleFinishRequest finish;
         try
         {
             token.ThrowIfCancellationRequested();
-            var run = await RunScheduledJobAcrossAccountsAsync(schedule, token);
-            var incomplete = run.Result is { MissingDays.Count: > 0 } or { PendingProcessingDays.Count: > 0 };
+            var run = await RunScheduledJobAcrossAccountsAsync(schedule, token, readyDay: readyDay);
+            WatchSpeakers |= run.Result?.WaitingForSpeakers == true;
+            // A label-only pickup cannot complete the parent range: the
+            // ordinary turn still owns all coverage and quota decisions.
+            var incomplete = readyFeed.Length > 0 ||
+                run.Result is { MissingDays.Count: > 0 } or { PendingProcessingDays.Count: > 0 };
             finish = new FeedScheduleFinishRequest
             {
                 ScheduleId = schedule.Id,
@@ -128,8 +139,28 @@ internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings
         string Message)> RunScheduledJobAcrossAccountsAsync(
         FeedSchedule schedule,
         CancellationToken cancellationToken,
-        bool acquisitionOnly = false)
+        bool acquisitionOnly = false, string readyDay = "")
     {
+        if (readyDay.Length > 0)
+        {
+            JobRunResult? pickup = null;
+            var job = schedule.Job;
+            if (job.Transcribe && job.Diarize && job.Combine
+                && string.CompareOrdinal(readyDay, job.StartDate) >= 0
+                && string.CompareOrdinal(readyDay, job.EndDate) <= 0)
+            {
+                var pooled = schedule.AccountProfileId.Equals("automatic", StringComparison.OrdinalIgnoreCase);
+                var profile = pooled ? worker.AvailableAccountProfileIds().FirstOrDefault() ?? "default"
+                    : schedule.AccountProfileId;
+                pickup = await RunAndAnalyzeJobAsync(job with
+                {
+                    StartDate = readyDay, EndDate = readyDay, MaxProcessingDays = 1,
+                    LocalOnly = true, KeepOriginals = true,
+                }, cancellationToken, schedule.Analyze, profile, pooled);
+            }
+            return (pickup, false, DateTimeOffset.UtcNow.AddSeconds(4).ToString("O"),
+                "Local speaker pickup finished; the next regular turn checks remaining coverage.");
+        }
         var currentVerified = false;
         if (!acquisitionOnly)
         {
@@ -364,8 +395,8 @@ internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings
             {
                 if (lastResult is { WaitingForSpeakers: true, MissingDays.Count: 0 })
                 {
-                    return (lastResult, false, DateTimeOffset.UtcNow.AddMinutes(1).ToString("O"),
-                        "NAS labeling speakers. Checking for results in about a minute.");
+                    return (lastResult, false, DateTimeOffset.UtcNow.AddSeconds(4).ToString("O"),
+                        "NAS labeling speakers. Watching this recording for completed labels.");
                 }
                 return (
                     lastResult,

@@ -19,6 +19,7 @@ from pathlib import Path
 import platform
 import sqlite3
 import statistics
+import subprocess
 import time
 import uuid
 
@@ -47,6 +48,26 @@ _DEFAULTS = {"model":"turbo", "asr_engine":"auto", "device":"auto", "device_inde
              "compute_type":"auto", "batch_size":8, "diarization_engine":"community-1",
              "diarization_device":"auto", "analysis_provider":"local",
              "analysis_model":"ggml-org/gemma-4-12B-it-GGUF:Q4_0", "analysis_device":"auto"}
+
+
+def gpu_sample(index: int = 0) -> dict[str, int]:
+    """Optional local telemetry for overflow decisions and slow generation diagnostics."""
+    import shutil
+    binary = shutil.which("nvidia-smi")
+    if not binary:
+        return {}
+    try:
+        row = subprocess.run(
+            [binary, f"--id={int(index)}", "--query-gpu=utilization.gpu,memory.free,memory.total",
+             "--format=csv,noheader,nounits"], capture_output=True, check=True, text=True,
+            timeout=2, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout.strip()
+        busy, free, total = map(int, row.split(","))
+        if 0 <= busy <= 100 and 0 <= free <= total:
+            return {"load_pct": busy, "free_mib": free, "total_mib": total}
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    return {}
 
 
 def profile_key(stage, settings):

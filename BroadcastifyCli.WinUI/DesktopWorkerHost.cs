@@ -26,6 +26,8 @@ internal sealed class DesktopWorkerHost
     private Task _turn = Task.CompletedTask;
     private CancellationTokenSource _cancel = new();
     private DateTimeOffset _nextCheck;
+    private DateTimeOffset _normalCheck;
+    private bool _watchSpeakers;
 
     internal static async Task<State?> SendAsync(Command command, int timeout = 1500)
     {
@@ -121,6 +123,7 @@ internal sealed class DesktopWorkerHost
                             _settings.LanSharePort, localOnly: !_settings.LanShareEnabled);
                         await _worker.RecoverFeedSchedulesAsync(CancellationToken.None);
                         _reload = false;
+                        _watchSpeakers = false;
                         _nextCheck = DateTimeOffset.MinValue;
                         AppDiagnostics.AppendLifecycle("Background master ready");
                     }
@@ -175,6 +178,7 @@ internal sealed class DesktopWorkerHost
             case Command.Resume:
                 File.Delete(PauseMarker);
                 _paused = false;
+                _watchSpeakers = false;
                 _nextCheck = DateTimeOffset.MinValue;
                 break;
             case Command.Quit:
@@ -196,20 +200,39 @@ internal sealed class DesktopWorkerHost
 
     private async Task DispatchAsync(WorkerClient client, CancellationToken token)
     {
+        var probe = _watchSpeakers && DateTimeOffset.UtcNow < _normalCheck;
         try
         {
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(AppSettingsStore.TestDataRootEnvironment))
                 && client.HasConfiguredAccountCredentials)
-                await new DesktopScheduleRunner(client, AppSettingsStore.Load()).CheckOnceAsync(token);
+            {
+                string feed = "", day = "";
+                if (probe)
+                {
+                    // Only the local companion checks the bounded NAS spool.
+                    // No Python process, archive inventory or provider request while waiting.
+                    var ready = await client.SharedJobsRequestAsync("/speakers-ready");
+                    feed = ready.GetProperty("feed_id").GetString() ?? "";
+                    day = ready.GetProperty("day").GetString() ?? "";
+                    if (feed.Length == 0 || day.Length == 0) return;
+                }
+                var runner = new DesktopScheduleRunner(client, AppSettingsStore.Load());
+                await runner.CheckOnceAsync(token, feed, day);
+                _watchSpeakers = runner.WatchSpeakers;
+            }
         }
         catch (Exception) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
+            _watchSpeakers = false;
             AppDiagnostics.AppendActivity($"Schedule check will retry ({ex.GetType().Name}).");
         }
         finally
         {
-            _nextCheck = DateTimeOffset.UtcNow.AddMinutes(1);
+            var now = DateTimeOffset.UtcNow;
+            if (!probe) _normalCheck = now.AddMinutes(1);
+            _nextCheck = _watchSpeakers && now.AddSeconds(4) < _normalCheck
+                ? now.AddSeconds(4) : _normalCheck;
         }
     }
 }
