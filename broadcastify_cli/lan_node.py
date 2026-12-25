@@ -1020,25 +1020,7 @@ def create_lan_node_server(
                     self.wfile.write(chunk)
 
         def _artifact(self, path: Path, sha256: str) -> None:
-            size = path.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            content_type = {
-                ".json": "application/json; charset=utf-8",
-                ".mp3": "audio/mpeg",
-            }.get(path.suffix.lower(), "text/plain; charset=utf-8")
-            self.send_header(
-                "Content-Type",
-                content_type,
-            )
-            self.send_header("Content-Length", str(size))
-            self.send_header("X-Radio-Archive-Protocol", LAN_PROTOCOL)
-            self.send_header("X-Radio-Archive-SHA256", sha256)
-            self.send_header("Cache-Control", "private, no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(256 * 1024), b""):
-                    self.wfile.write(chunk)
+            _serve_retained_media(self, path, artifact_sha256=sha256)
 
     class LanNodeServer(ThreadingHTTPServer):
         address_family = (

@@ -2218,10 +2218,12 @@ def _safe_media_path(state: WebAppState, relative_value: str) -> Path:
     return candidate
 
 
-def _serve_retained_media(self: BaseHTTPRequestHandler, path: Path) -> None:
+def _serve_retained_media(
+    self: BaseHTTPRequestHandler, path: Path, *, artifact_sha256: str = "",
+) -> None:
     size = path.stat().st_size
     start = 0
-    end = max(0, size - 1)
+    end = size - 1
     status = HTTPStatus.OK
     range_value = self.headers.get("Range", "")
     if range_value:
@@ -2241,7 +2243,14 @@ def _serve_retained_media(self: BaseHTTPRequestHandler, path: Path) -> None:
         status = HTTPStatus.PARTIAL_CONTENT
     length = max(0, end - start + 1)
     self.send_response(status)
-    self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "audio/mpeg")
+    if artifact_sha256:
+        self.send_header("X-Radio-Archive-Protocol", LAN_PROTOCOL)
+        self.send_header("X-Radio-Archive-SHA256", artifact_sha256)
+        content_type = {".json": "application/json; charset=utf-8",
+                        ".mp3": "audio/mpeg"}.get(path.suffix.lower(), "text/plain; charset=utf-8")
+    else:
+        content_type = mimetypes.guess_type(path.name)[0] or "audio/mpeg"
+    self.send_header("Content-Type", content_type)
     self.send_header("Content-Length", str(length))
     self.send_header("Accept-Ranges", "bytes")
     self.send_header("Last-Modified", formatdate(path.stat().st_mtime, usegmt=True))
@@ -3948,26 +3957,7 @@ def create_server(
                     self.wfile.write(chunk)
 
         def _lan_artifact(self, path: Path, sha256: str) -> None:
-            size = path.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            content_type = {
-                ".json": "application/json; charset=utf-8",
-                ".mp3": "audio/mpeg",
-            }.get(path.suffix.lower(), "text/plain; charset=utf-8")
-            self.send_header(
-                "Content-Type",
-                content_type,
-            )
-            self.send_header("Content-Length", str(size))
-            self.send_header("X-Radio-Archive-Protocol", LAN_PROTOCOL)
-            self.send_header("X-Radio-Archive-SHA256", sha256)
-            self.send_header("Cache-Control", "private, no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-            self.end_headers()
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(256 * 1024), b""):
-                    self.wfile.write(chunk)
+            _serve_retained_media(self, path, artifact_sha256=sha256)
 
     class LocalThreadingHTTPServer(ThreadingHTTPServer):
         address_family = (

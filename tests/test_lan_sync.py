@@ -442,6 +442,27 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
         assert published.with_suffix(".txt").read_bytes() == corrected
         assert any(p.read_bytes() == previous for p in published.parents[1].rglob("*.json"))
         assert client.sync_changes(storage).bytes_copied == 0
+
+        def publish_audio(data: bytes) -> int:
+            recording.write_bytes(data)
+            payload["audio_sha256"] = hashlib.sha256(data).hexdigest()
+            source.write_text(json.dumps(payload), encoding="utf-8")
+            update = client.sync_transcripts(storage, feed, day, fingerprint)
+            assert not update.failures, update.failures
+            assert published.parents[1].joinpath(recording.name).read_bytes() == data
+            return update.bytes_copied
+
+        original = bytes(range(256)) * 4096
+        publish_audio(original)
+        growing = b"NEW" + original[3:-4] + b"SEAM" + b"tail" * 16384
+        assert publish_audio(growing) < len(growing) // 4
+        # Re-encoding changed a block in the middle: partial assembly cannot
+        # pass the master's digest and must fall back to one complete transfer.
+        rebuilt = growing[:500000] + b"edit" + growing[500004:] + b"end"
+        assert publish_audio(rebuilt) >= len(rebuilt)
+        history = published.parents[1] / ".storage-versions" / "retained"
+        for version in (original, growing):
+            assert (history / f"{hashlib.sha256(version).hexdigest()}-{recording.name}").read_bytes() == version
     finally:
         follower.server_close()
         server.shutdown()

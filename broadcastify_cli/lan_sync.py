@@ -9,6 +9,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import sys
@@ -2265,6 +2266,26 @@ class LanDiscoveryResponder:
                 continue
 
 
+def _clone_recording(source: Path, output: Any) -> int:
+    """Seed a new, unpublished inode. Never patch a hard link to live audio."""
+    if source.is_symlink() or not source.is_file() or source.resolve() != source:
+        return 0
+    with source.open("rb") as previous:
+        size = os.fstat(previous.fileno()).st_size
+        if sys.platform == "linux":
+            import fcntl
+            try:
+                # FICLONE on OpenZFS shares unchanged records, not the inode.
+                # Python added the constant in 3.12; support older Linux hosts.
+                fcntl.ioctl(output.fileno(), getattr(fcntl, "FICLONE", 0x40049409), previous.fileno())
+                return size
+            except OSError:
+                output.seek(0)
+                output.truncate()
+        shutil.copyfileobj(previous, output, length=1024 * 1024)
+        return size
+
+
 def _publish_storage_revision(
     day: Path, revision: Path, artifacts: Sequence[TranscriptArtifact], hashes: ArchiveHashCache,
 ) -> None:
@@ -2970,6 +2991,7 @@ class LanArchiveSyncClient:
                         peer,
                         artifact,
                         target,
+                        target_for(day_dir, expected) if self.primary_storage and expected.kind == "audio" else None,
                     )
                     copied += 1
                     copied_bytes += transferred
@@ -5224,6 +5246,7 @@ class LanArchiveSyncClient:
         peer: str,
         artifact: TranscriptArtifact,
         target: Path,
+        previous: Path | None = None,
     ) -> int:
         endpoint = (
             f"{peer}/api/lan/v1/transcripts/{quote(artifact.feed_id, safe='')}/"
@@ -5236,53 +5259,80 @@ class LanArchiveSyncClient:
         partial = target.with_name(
             f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.lan-part"
         )
-        digest = hashlib.sha256()
         received = 0
+
+        def fetch(session: requests.Session, handle: Any, span: tuple[int, int] | None = None) -> bool:
+            """Return True for a complete body, including a peer ignoring Range."""
+            nonlocal received
+            request_headers = dict(headers)
+            if span:
+                request_headers["Range"] = f"bytes={span[0]}-{span[1]}"
+            with session.get(
+                endpoint, headers=request_headers, stream=True,
+                timeout=(self.connect_timeout, self.read_timeout), allow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                if str(response.headers.get("X-Radio-Archive-SHA256") or "").lower() != artifact.sha256:
+                    raise LanSyncError("The transcript response hash changed after inventory.")
+                full = response.status_code == 200
+                if full:
+                    start, length = 0, artifact.size
+                    handle.seek(0)
+                    handle.truncate()
+                    digest = hashlib.sha256()
+                elif span and response.status_code == 206 and response.headers.get("Content-Range") == (
+                    f"bytes {span[0]}-{span[1]}/{artifact.size}"
+                ):
+                    start, length = span[0], span[1] - span[0] + 1
+                else:
+                    raise LanSyncError("The peer returned an unexpected artifact range.")
+                if response.headers.get("Content-Length") != str(length):
+                    raise LanSyncError("The transcript response size changed after inventory.")
+                handle.seek(start)
+                left = length
+                for chunk in response.iter_content(chunk_size=256 * 1024):
+                    left -= len(chunk)
+                    if left < 0:
+                        raise LanSyncError("The peer sent more transcript data than advertised.")
+                    handle.write(chunk)
+                    if full:
+                        digest.update(chunk)
+                    received += len(chunk)
+                if left:
+                    raise LanSyncError("Incomplete transcript artifact transfer.")
+                if full and digest.hexdigest() != artifact.sha256:
+                    raise LanSyncError("The copied transcript artifact failed hash verification.")
+                return full
+
+        def verified(handle: Any) -> bool:
+            if handle.seek(0, os.SEEK_END) != artifact.size:
+                return False
+            handle.seek(0)
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            return digest.hexdigest() == artifact.sha256
+
         try:
-            with self._lan_session() as session:
-                with session.get(
-                    endpoint,
-                    headers=headers,
-                    stream=True,
-                    timeout=(self.connect_timeout, self.read_timeout),
-                    allow_redirects=False,
-                ) as response:
-                    response.raise_for_status()
-                    if str(
-                        response.headers.get("X-Radio-Archive-SHA256") or ""
-                    ).lower() != artifact.sha256:
-                        raise LanSyncError(
-                            "The transcript response hash changed after inventory."
-                        )
-                    try:
-                        content_length = int(
-                            response.headers.get("Content-Length") or 0
-                        )
-                    except ValueError as exc:
-                        raise LanSyncError(
-                            "The peer returned an invalid artifact length."
-                        ) from exc
-                    if content_length != artifact.size:
-                        raise LanSyncError(
-                            "The transcript response size changed after inventory."
-                        )
-                    with partial.open("xb") as handle:
-                        for chunk in response.iter_content(chunk_size=256 * 1024):
-                            if not chunk:
-                                continue
-                            received += len(chunk)
-                            if received > artifact.size:
-                                raise LanSyncError(
-                                    "The peer sent more transcript data than advertised."
-                                )
-                            digest.update(chunk)
-                            handle.write(chunk)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-            if received != artifact.size or digest.hexdigest() != artifact.sha256:
-                raise LanSyncError(
-                    "The copied transcript artifact failed size/hash verification."
-                )
+            with self._lan_session() as session, partial.open("x+b") as handle:
+                # Growing MP3s can change their header and their last seam. If
+                # anything else moved, the full-file check forces one full GET.
+                edge = 64 * 1024
+                old_size = 0
+                if (previous and artifact.kind == "audio" and not previous.is_symlink()
+                        and previous.is_file() and previous.resolve() == previous
+                        and 4 * edge < previous.stat().st_size < artifact.size):
+                    old_size = _clone_recording(previous, handle)
+                if 4 * edge < old_size < artifact.size:
+                    full = fetch(session, handle, (0, edge - 1))
+                    if not full:
+                        full = fetch(session, handle, (old_size - edge, artifact.size - 1))
+                    if not full and not verified(handle):
+                        fetch(session, handle)
+                else:
+                    fetch(session, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
             try:
                 os.link(partial, target)
             except FileExistsError as exc:
