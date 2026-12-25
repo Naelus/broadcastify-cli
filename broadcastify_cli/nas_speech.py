@@ -111,6 +111,21 @@ def _poll(session: Any, endpoint: str, digest: str, *, probe: bool = False) -> d
         return data
 
 
+def _waiting_clips(jobs: list[dict]):
+    for row in jobs:
+        if row.get("status") != "waiting_processing" or row.get("control"):
+            continue
+        scope = row.get("scope") or {}
+        feed = str(scope.get("feed_id"))
+        if row.get("owner") == "desktop" and scope.get("start_date") == scope.get("end_date"):
+            yield feed, str(scope.get("start_date"))
+        elif row.get("owner") == "master":
+            estimate = (row.get("scope_progress") or {}).get("estimate") or {}
+            for stage in estimate.get("stages", []):
+                if stage.get("stage") == "nas_speakers":
+                    yield feed, str(stage.get("day"))
+
+
 def ready_day(root: Path, jobs: list[dict], url: str, key: str) -> tuple[str, str]:
     """A local scheduler hint only. Never claim work or accept labels from a probe."""
     import requests
@@ -124,14 +139,8 @@ def ready_day(root: Path, jobs: list[dict], url: str, key: str) -> tuple[str, st
             if key:
                 session.headers["X-Radio-Archive-LAN-Key"] = key
             checked = 0
-            for row in jobs:
-                if (row.get("owner") != "desktop" or row.get("status") != "waiting_processing"
-                        or row.get("control")):
-                    continue
-                scope = row.get("scope") or {}
-                feed, date = str(scope.get("feed_id")), str(scope.get("start_date"))
-                if (not re.fullmatch(r"[0-9]+", feed) or date != scope.get("end_date")
-                        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date)):
+            for feed, date in _waiting_clips(jobs):
+                if not re.fullmatch(r"[0-9]+", feed) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
                     continue
                 day = date.replace("-", "")
                 audio = root / feed / day / f"combined_{feed}_{day}.mp3"

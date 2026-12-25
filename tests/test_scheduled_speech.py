@@ -172,6 +172,9 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
                 "X-Radio-Archive-LAN-Key": "test", "X-Forwarded-For": "127.0.0.1",
             }, timeout=2)
             assert response.status_code == 403
+        (spool / "speed").write_text('{"seconds_per_audio_second":0.4}', encoding="utf-8")
+        gpu = {"free_mib": 16000, "load_pct": 3}
+        monkeypatch.setattr("broadcastify_cli.workflow_eta.gpu_sample", lambda index: gpu)
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
         assert nas_speech.ready_day(tmp_path, waiting, url, "test") == ("", "")
         assert nas_speech.offer(audio, checker, url, "test") == "pending"
@@ -184,10 +187,24 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
             [SimpleNamespace(text="radio", words=[SimpleNamespace(word=" radio", start=1.1, end=1.8)])],
             SimpleNamespace(duration=300.0)))
         job = nas_speech.pending(audio)
+        from broadcastify_cli.workflow_eta import TimingStore, estimate_work, profile_key, remaining_work
+        settings = dict(feed_id="90001", transcribe=True, diarize=True)
+        days = [dict(archive_date="2026-03-03", has_combined=True)]
+        calibration = TimingStore(tmp_path)
+        calibration.sample("audio_setup", profile_key("audio_setup", settings), 1, 5)
+        calibration.sample("transcribe", profile_key("transcribe", settings), 300, 25)
+        work, _ = remaining_work(tmp_path, tmp_path / "eta.sqlite3", settings, days, False)
+        eta = estimate_work(tmp_path, settings, work, now=job["started"])
+        # The concurrent 30s desktop leg fits inside the 120s speaker leg.
+        assert not eta["unknown_stages"]
+        assert eta["upper_seconds"] == max(s["upper_seconds"] for s in eta["stages"])
         assert checker.stage_words(audio, job, lambda: model)
         assert words_path(audio).exists()
         assert not list((day / "transcripts").glob("*.json"))
         assert not list((day / "transcripts").glob("*.txt"))
+        work, _ = remaining_work(tmp_path, tmp_path / "eta.sqlite3", settings, days, False)
+        assert [w["stage"] for w in work] == ["nas_speakers"]
+        assert work[0]["words_staged"] and work[0]["units"] == job["duration"]
         checker = checker_for()
         assert not checker.stage_words(audio, job, lambda: pytest.fail("Recognized the same audio twice"))
         [clip] = list(spool.glob("*.flac"))
@@ -197,9 +214,6 @@ def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: 
         monkeypatch.setattr(nas_speech, "MAX_PAIR_SECONDS", 899)
         assert nas_speech.offer(queued, checker, url, "test") is None
         monkeypatch.setattr(nas_speech, "MAX_PAIR_SECONDS", 900)
-        (spool / "speed").write_text('{"seconds_per_audio_second":0.4}', encoding="utf-8")
-        gpu = {"free_mib": 16000, "load_pct": 3}
-        monkeypatch.setattr("broadcastify_cli.workflow_eta.gpu_sample", lambda index: gpu)
         assert nas_speech.offer(queued, checker, url, "test") is None
         assert len(list(spool.glob("*.flac"))) == 1
         gpu["free_mib"] = 3000

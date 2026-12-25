@@ -63,7 +63,8 @@ def workflow_result(event: dict[str, Any] | None) -> dict[str, Any] | None:
     if not event:
         return None
     result = event.get("result") or {}
-    keys = {"feed_id","requested_days","completed_days","download_limited","quota_message","pending_processing_days","missing_days"}
+    keys = {"feed_id","requested_days","completed_days","download_limited","quota_message",
+            "pending_processing_days","missing_days","waiting_for_speakers"}
     return {"type":event.get("type"),"result":{k:v for k,v in result.items() if k in keys}}
 
 

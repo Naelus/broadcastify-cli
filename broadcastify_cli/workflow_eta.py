@@ -29,6 +29,7 @@ LABELS = {"combine": "Combine audio", "audio_setup": "Load audio models",
           "speaker_offer": "Offer speaker audio", "speaker_collect": "Collect speaker labels",
           "publish": "Publish verified evidence",
           "transcribe": "Transcription", "speakers": "Speaker labels",
+          "nas_speakers": "NAS speaker labels",
           "analysis_setup": "Import and load analysis", "analysis": "Incident analysis",
           "summary": "Daily summaries", "index": "Search indexing", "download": "Downloads"}
 _scope = ContextVar("workflow_timing_scope", default=None)
@@ -261,18 +262,27 @@ def estimate_work(root, settings, work, *, now=None):
     stages, unknown, low, high = [], [], 0.0, 0.0
     # A whole-library estimate may contain thousands of day/stage pairs. Read
     # each calibration once, rather than opening SQLite for every pair.
-    profiles = {item["stage"]: profile_key(item["stage"], settings) for item in work}
+    profiles = {stage: profile_key(stage, settings) for stage in {item["stage"] for item in work}
+                if stage != "nas_speakers"}
     rates = {stage: store.rates(stage, profile) for stage, profile in profiles.items()}
+    overlap = {}
     for item in work:
         stage, units = item["stage"], item["units"]
-        rate = rates[stage]
+        rate = rates.get(stage)
         entry = {"stage":stage,"label":LABELS[stage],"day":item.get("day", ""),"units":units}
+        if stage == "nas_speakers":
+            entry["words_staged"] = item["words_staged"]
+            speed = item.get("worker_rate")
+            if isinstance(speed, (float, int)) and 0 < speed < 1 and units > 0:
+                seconds = units * speed + item["queue_wait"]
+                rate = (.65 * seconds / units, 2 * seconds / units, 1)
         if units <= 0 or rate is None:
             unknown.append(LABELS[stage])
             entry["state"] = "learning" if units > 0 else "waiting_for_input"
         else:
             lower, upper, samples = rate
-            elapsed = max((now-r[5] for r in active if r[0]==stage and r[1]==profiles[stage] and r[3].replace('-','')==item.get('day','').replace('-','')), default=0)
+            elapsed = (max(0, now-item["started"]) if stage == "nas_speakers" else
+                       max((now-r[5] for r in active if r[0]==stage and r[1]==profiles[stage] and r[3].replace('-','')==item.get('day','').replace('-','')), default=0))
             # This outer scope excludes nested inference from its saved sample.
             # Its wall-clock age cannot be subtracted from exclusive setup time.
             if stage == "analysis_setup":
@@ -282,9 +292,19 @@ def estimate_work(root, settings, work, *, now=None):
                 entry["state"] = "overdue"
             else:
                 a,b = max(0,lower*units-elapsed), max(0,upper*units-elapsed)
-                low += a; high += b
+                if item.get("lane"):
+                    lanes = overlap.setdefault(item["day"], {})
+                    x, y = lanes.get(item["lane"], (0, 0))
+                    lanes[item["lane"]] = (x + a, y + b)
+                else:
+                    low += a; high += b
                 entry.update(state="estimated",lower_seconds=round(a),upper_seconds=round(b),samples=samples)
         stages.append(entry)
+    # Windows setup + recognition and the paired CPU run concurrently on the
+    # same clip. Neither lane can release downstream analysis on its own.
+    for lanes in overlap.values():
+        low += max(x for x, _ in lanes.values())
+        high += max(y for _, y in lanes.values())
     return {"lower_seconds":round(low),"upper_seconds":round(high),"unknown_stages":sorted(set(unknown)),"stages":stages,"as_of":datetime.fromtimestamp(now,timezone.utc).isoformat()}
 
 
@@ -298,10 +318,12 @@ the analyzer; a cached window contributes no remaining inference time.
     from .analysis import build_transcript_windows, PROMPT_VERSION, WINDOW_PROMPT_VERSION, DEFAULT_EMBEDDING_MODEL
     from .analysis_providers import AnalysisProviderConfig
     from .audio import list_source_mp3s
+    from .nas_speech import pending as pending_speakers, MAX_SECONDS, MAX_WAIT
+    from .speech_checkpoint import words_path
     from .storage import AnalysisStore
     work, provisional = [], []
-    def add(stage, units, day):
-        work.append({"stage":stage, "units":units, "day":day})
+    def add(stage, units, day, **options):
+        work.append({"stage":stage, "units":units, "day":day, **options})
     with AnalysisStore(database) as store:
         needs_density = analyze and settings.get("transcribe") and any(not d.get("has_transcript") and not (d.get("source_unavailable") or d.get("awaiting_source")) for d in days)
         history = store.connection.execute("SELECT id,duration_seconds FROM feed_days WHERE feed_id=? AND duration_seconds>0 ORDER BY archive_date DESC LIMIT 3", (str(settings.get("feed_id")),)).fetchall() if needs_density else []
@@ -325,12 +347,32 @@ the analyzer; a cached window contributes no remaining inference time.
                 add("combine", sum(p.stat().st_size for p in list_source_mp3s(folder)), label)
             needs_asr = settings.get("transcribe") and not day.get("has_transcript")
             needs_speakers = settings.get("diarize") and not day.get("has_diarization")
-            if needs_asr or needs_speakers:
-                add("audio_setup", 1, label)
-            if needs_speakers:
-                add("speakers", duration, label)
-            if needs_asr:
-                add("transcribe", duration, label)
+            offered = pending_speakers(audio) if needs_speakers else None
+            if offered and isinstance(offered.get("duration"), (int, float)) and 0 < offered["duration"] <= MAX_SECONDS:
+                duration = offered["duration"]
+                # This is only a progress hint. The consumer validates the
+                # checkpoint digest, model, seam and recording before use.
+                words = words_path(audio)
+                try:
+                    staged = not words.is_symlink() and words.is_file() and words.stat().st_mtime >= offered["started"]
+                except OSError:
+                    staged = False
+                wait = offered.get("queue_wait", 0)
+                add("nas_speakers", duration, label, lane="nas", started=offered["started"],
+                    queue_wait=wait if isinstance(wait, (int, float)) and 0 <= wait <= MAX_WAIT else 0,
+                    worker_rate=offered.get("worker_rate"), words_staged=staged)
+                if needs_asr and not staged:
+                    add("audio_setup", 1, label, lane="desktop")
+                    add("transcribe", duration, label, lane="desktop")
+                provisional.append("NAS tail only; Windows words staged pending verification" if staged else
+                                   "Windows transcription overlaps NAS speaker labeling")
+            else:
+                if needs_asr or needs_speakers:
+                    add("audio_setup", 1, label)
+                if needs_speakers:
+                    add("speakers", duration, label)
+                if needs_asr:
+                    add("transcribe", duration, label)
             if not analyze or (day.get("has_analysis") and day.get("has_search_index")):
                 continue
             stored = store.get_day(str(settings["feed_id"]), date.fromisoformat(label))
@@ -389,7 +431,16 @@ def decorate_queue(rows, root):
         elif status == "scheduled":
             estimate.update(state="scheduled", message="Waiting for the scheduler to start remaining work", next_start_at=row.get("next_start_at"))
         elif status == "waiting_processing":
-            estimate.update(state="waiting_processing", message="Audio retained; waiting for speaker labels or the next local processing turn")
+            remote = next((s for s in estimate.get("stages", []) if s["stage"] == "nas_speakers"), None)
+            message = "Audio retained; waiting for the next local processing turn"
+            if remote:
+                message = "Waiting for NAS speaker labels · " + (
+                    "Windows words staged" if remote.get("words_staged") else "Windows transcription pending verification")
+                if remote["state"] == "estimated":
+                    message += f" · NAS estimate {remote['lower_seconds']}–{remote['upper_seconds']}s at last check"
+                elif remote["state"] == "overdue":
+                    message += " · beyond measured time; checking for results"
+            estimate.update(state="waiting_processing", message=message)
         elif status == "waiting_quota" or source:
             estimate.update(state="waiting_source",message="Finish time waits for source acquisition" + (" and eligible quota" if status=="waiting_quota" else ""))
         elif not estimate or "as_of" not in estimate:

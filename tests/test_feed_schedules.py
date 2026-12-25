@@ -298,6 +298,27 @@ def test_maintenance_defer_retries_but_explicit_cancel_is_final(
         assert store.claim_due_feed_schedule(now=now + timedelta(hours=1)) is None
 
 
+def test_ready_speaker_pickup_claims_only_its_own_due_schedule_and_preserves_the_range(tmp_path: Path) -> None:
+    path = tmp_path / "schedules.sqlite3"
+    now = datetime(2026, 8, 2, 12, tzinfo=timezone.utc)
+    with AnalysisStore(path) as store:
+        store.save_feed_schedule(_payload())
+        store.save_feed_schedule({**_payload(), "feed_id": "90002", "backfill_start_date": "2026-05-01"})
+        claim = store.claim_due_feed_schedule(now=now, ready_feed="90002")
+        assert claim["feed_id"] == "90002"
+        store.finish_feed_schedule(claim["id"], status="processed", due_date=claim["due_date"],
+            now=now, outcome={"pending_processing_days": True, "waiting_for_speakers": True, "watch_speakers": True})
+        assert store.claim_due_feed_schedule(now=now, ready_feed="90002") is None
+    with AnalysisStore(path) as resumed:
+        later = now + timedelta(seconds=6)
+        pickup = resumed.claim_due_feed_schedule(now=later, ready_feed="90002")
+        assert pickup["id"] == claim["id"]
+        finished = resumed.finish_feed_schedule(pickup["id"], due_date=pickup["due_date"],
+            status="processed", outcome={"pickup": True}, now=later)
+        assert finished["state"] == "deferred" and finished["backfill_start_date"] == "2026-05-01"
+        assert resumed.claim_due_feed_schedule(now=later)["feed_id"] == "90001"
+
+
 def test_disabled_schedule_does_not_claim_and_can_be_removed(tmp_path: Path) -> None:
     database = tmp_path / "analysis.sqlite3"
     now = datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc)

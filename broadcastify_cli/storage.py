@@ -888,11 +888,34 @@ class AnalysisStore:
         message: str = "",
         next_request_at: str = "",
         now: datetime | None = None,
+        outcome: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        current = self._aware_local(now).astimezone(timezone.utc)
+        if status == "processed":
+            # Both native and web schedulers report facts, not independent
+            # completion/retry policies. A pickup never closes a whole range.
+            if not outcome:
+                raise ValueError("A scheduled processing result is required.")
+            if outcome.get("download_limited"):
+                status = "waiting_quota"
+                message = message or "Waiting for the next rolling archive-request slot; retained work will be rechecked."
+            elif outcome.get("pickup") or outcome.get("missing_days") or outcome.get("pending_processing_days"):
+                status = "deferred"
+                if outcome.get("pickup"):
+                    message = "Local speaker pickup finished; the next regular turn checks remaining coverage."
+                    next_request_at = (current + timedelta(seconds=4)).isoformat()
+                elif outcome.get("waiting_for_speakers") and not outcome.get("missing_days"):
+                    watching = outcome.get("watch_speakers")
+                    message = ("NAS labeling speakers. Watching for completed labels." if watching else
+                               "NAS labeling speakers. Checking for results in about a minute.")
+                    next_request_at = (current + timedelta(seconds=4 if watching else 60)).isoformat()
+                elif not next_request_at:
+                    message = "Retained work will be rechecked shortly."
+            else:
+                status, message = "complete", "Scheduled feed run completed."
         allowed = {"complete", "waiting_quota", "failed", "canceled", "deferred"}
         if status not in allowed:
             raise ValueError("Unsupported schedule completion status.")
-        current = self._aware_local(now).astimezone(timezone.utc)
         finished = current.isoformat(timespec="seconds")
         # A failed worker attempt is not a completed daily run. Keep the due date
         # eligible after a bounded backoff so a repaired credential, provider-ID

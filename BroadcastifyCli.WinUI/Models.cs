@@ -819,6 +819,9 @@ internal sealed record FeedScheduleSaveRequest
 
 internal sealed record FeedScheduleFinishRequest
 {
+    [JsonPropertyName("outcome")]
+    public object? Outcome { get; init; }
+
     [JsonPropertyName("schedule_id")]
     public long ScheduleId { get; init; }
 

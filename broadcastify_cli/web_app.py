@@ -626,10 +626,12 @@ class JobManager:
         database_path: Path,
         working_dir: Path,
         credential_store: EncryptedCredentialStore | None = None,
+        *, speaker_key: str = "",
     ) -> None:
         self.output_dir = output_dir
         self.database_path = database_path
         self.working_dir = working_dir
+        self._speaker_key = speaker_key
         self.credential_store = credential_store or (
             EncryptedCredentialStore.for_working_directory(working_dir)
         )
@@ -965,16 +967,28 @@ class JobManager:
                     self._condition.notify_all()
                 # Keep the saved workflow alive across browser disconnects.
                 # Other jobs and the native downloader may run during this wait.
+                next_scan = time.monotonic() + self.WAITING_RECHECK_SECONDS
                 while job.status in WAITING_STATES and not self._closing and not job.cancel_requested:
+                    remote = (job.status == "waiting_processing" and any(
+                        s.get("stage") == "nas_speakers"
+                        for s in (job.scope_progress.get("estimate") or {}).get("stages", [])
+                    ))
                     with self._condition:
                         # Desktop progress heartbeats also notify this condition.
                         # They must not restart a full waiting-job scan.
                         self._condition.wait_for(
                             lambda: self._closing or job.cancel_requested or job.status not in WAITING_STATES,
-                            timeout=self.WAITING_RECHECK_SECONDS,
+                            timeout=min(4, self.WAITING_RECHECK_SECONDS) if remote else self.WAITING_RECHECK_SECONDS,
                         )
                     if self._closing or job.cancel_requested or job.status not in WAITING_STATES:
                         break
+                    if remote and time.monotonic() < next_scan:
+                        feed, _ = nas_speech.ready_day(
+                            self.output_dir, [job.snapshot()], os.getenv("BROADCASTIFY_PRIMARY_URL", ""), self._speaker_key,
+                        )
+                        if not feed:
+                            continue
+                    next_scan = time.monotonic() + self.WAITING_RECHECK_SECONDS
                     request = dict((payload or {}).get("job") or {})
                     days = self._scope_days(request)
                     analyze = bool((payload or {}).get("analyze"))
@@ -1951,9 +1965,6 @@ class FeedScheduleCoordinator:
                     # Local-only processing cannot prove that deferred source
                     # requests succeeded during the preceding acquisition pass.
                     limited = limited or self._acquisition_limited
-                incomplete = bool(result.get("missing_days")) or bool(
-                    result.get("pending_processing_days")
-                )
                 if limited and automatic_pool and phase != "processing":
                     next_phase = (
                         "acquisition"
@@ -1996,28 +2007,11 @@ class FeedScheduleCoordinator:
                         "processing",
                     )
                     return
-                quota = self._quota_status()
-                status = (
-                    "waiting_quota"
-                    if limited
-                    else "deferred"
-                    if incomplete
-                    else "complete"
-                )
-                message = (
-                    "Waiting for the next rolling archive-request slot; retained "
-                    "trusted-LAN/local work will be rechecked within five minutes."
-                    if limited
-                    else "Some archive days were deferred; retrying retained work shortly."
-                    if incomplete
-                    else "Scheduled feed run completed."
-                )
-                next_request_at = str(quota.get("next_request_at") or "") if limited else ""
-                if (status == "deferred" and result.get("waiting_for_speakers")
-                        and not result.get("missing_days")):
-                    message = "NAS labeling speakers. Checking for results in about a minute."
-                    next_request_at = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+                status, message = "processed", ""
+                outcome = {**result, "download_limited": limited}
+                next_request_at = str(self._quota_status().get("next_request_at") or "") if limited else ""
             else:
+                outcome = None
                 message = str(snapshot.get("error") or "Scheduled feed job failed.")
                 if (
                     automatic_pool
@@ -2047,6 +2041,7 @@ class FeedScheduleCoordinator:
                     status=status,
                     message=message,
                     next_request_at=next_request_at,
+                    outcome=outcome,
                 )
             self._active = None
             return
@@ -2582,7 +2577,7 @@ def create_server(
     jobs: JobManager | RemoteMasterJobManager = (
         RemoteMasterJobManager(master_client, root)
         if remote_master_enabled
-        else JobManager(root, database, work, credential_store)
+        else JobManager(root, database, work, credential_store, speaker_key=lan_catalog.sync_key)
     )
     scheduler = FeedScheduleCoordinator(jobs, database, work)
     state = WebAppState(

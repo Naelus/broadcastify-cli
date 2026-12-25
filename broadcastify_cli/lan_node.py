@@ -203,6 +203,7 @@ def create_lan_node_server(
             catalog.output_dir,
             relay_database_path,
             relay_working_dir,
+            speaker_key=catalog.sync_key,
         )
         if job_relay_enabled
         else None

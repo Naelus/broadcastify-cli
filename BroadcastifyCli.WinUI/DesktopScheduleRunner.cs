@@ -41,18 +41,21 @@ internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings
             token.ThrowIfCancellationRequested();
             var run = await RunScheduledJobAcrossAccountsAsync(schedule, token, readyDay: readyDay);
             WatchSpeakers |= run.Result?.WaitingForSpeakers == true;
-            // A label-only pickup cannot complete the parent range: the
-            // ordinary turn still owns all coverage and quota decisions.
-            var incomplete = readyFeed.Length > 0 ||
-                run.Result is { MissingDays.Count: > 0 } or { PendingProcessingDays.Count: > 0 };
             finish = new FeedScheduleFinishRequest
             {
                 ScheduleId = schedule.Id,
                 DueDate = schedule.DueDate,
-                Status = run.WaitingForQuota ? "waiting_quota" : incomplete ? "deferred" : "complete",
-                Message = run.WaitingForQuota || (incomplete && run.NextRequestAt.Length > 0)
-                    ? run.Message : incomplete ? "Retained work will be rechecked shortly."
-                    : "Scheduled feed run completed.",
+                Status = "processed",
+                Outcome = new
+                {
+                    download_limited = run.WaitingForQuota,
+                    missing_days = run.Result?.MissingDays.Count > 0,
+                    pending_processing_days = run.Result?.PendingProcessingDays.Count > 0,
+                    waiting_for_speakers = run.Result?.WaitingForSpeakers == true,
+                    watch_speakers = settings.NasSpeakerEnabled,
+                    pickup = readyFeed.Length > 0,
+                },
+                Message = run.Message,
                 NextRequestAt = run.NextRequestAt,
             };
         }
@@ -132,6 +135,24 @@ internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings
         }
     }
 
+    private async Task<JobRunResult?> ProcessLocalDayAsync(JobRequest job,
+        CancellationToken token, bool analyze, string profile, bool automatic)
+    {
+        // Including a slow label pickup: do not strand the independent
+        // sequential download producer behind analysis or model recovery.
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var producer = ContinueScheduledAcquisitionAsync(cancellation.Token);
+        try
+        {
+            return await RunAndAnalyzeJobAsync(job, token, analyze, profile, automatic);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await producer;
+        }
+    }
+
     private async Task<(
         JobRunResult? Result,
         bool WaitingForQuota,
@@ -152,14 +173,13 @@ internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings
                 var pooled = schedule.AccountProfileId.Equals("automatic", StringComparison.OrdinalIgnoreCase);
                 var profile = pooled ? worker.AvailableAccountProfileIds().FirstOrDefault() ?? "default"
                     : schedule.AccountProfileId;
-                pickup = await RunAndAnalyzeJobAsync(job with
+                pickup = await ProcessLocalDayAsync(job with
                 {
                     StartDate = readyDay, EndDate = readyDay, MaxProcessingDays = 1,
                     LocalOnly = true, KeepOriginals = true,
                 }, cancellationToken, schedule.Analyze, profile, pooled);
             }
-            return (pickup, false, DateTimeOffset.UtcNow.AddSeconds(4).ToString("O"),
-                "Local speaker pickup finished; the next regular turn checks remaining coverage.");
+            return (pickup, false, "", "");
         }
         var currentVerified = false;
         if (!acquisitionOnly)
@@ -356,48 +376,28 @@ internal sealed class DesktopScheduleRunner(WorkerClient worker, DesktopSettings
             AppendLog(
                 "Processing retained audio locally; a separate sequential acquisition pass "
                 + "will keep checking available account allowance while model work continues.");
-            using var acquisitionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var acquisition = ContinueScheduledAcquisitionAsync(acquisitionCancellation.Token);
-            try
+            lastResult = await ProcessLocalDayAsync(processingJob, cancellationToken, schedule.Analyze,
+                processingProfileId, automatic);
+            if (lastResult is not null)
             {
-                lastResult = await RunAndAnalyzeJobAsync(
-                    processingJob,
-                    cancellationToken,
-                    schedule.Analyze,
-                    processingProfileId,
-                    automaticProfilePolicy: automatic);
-                if (lastResult is not null)
+                // Narrowing the worker range must not finalize the saved
+                // schedule while other retained days still need a turn.
+                var remainingPlan = await worker.GetLibraryResumePlanAsync(
+                    settings.OutputDirectory, cancellationToken, schedule.FeedId,
+                    schedule.Job.StartDate, schedule.Job.EndDate, dispatch: true);
+                foreach (var remaining in remainingPlan.Days.Where(day =>
+                    day.FeedId == schedule.FeedId && day.NeedsLocalProcessing
+                    && string.CompareOrdinal(day.ArchiveDate, schedule.Job.StartDate) >= 0
+                    && string.CompareOrdinal(day.ArchiveDate, schedule.Job.EndDate) <= 0))
                 {
-                    // Narrowing the worker range must not finalize the saved
-                    // schedule while other retained days still need a turn.
-                    var remainingPlan = await worker.GetLibraryResumePlanAsync(
-                        settings.OutputDirectory, cancellationToken, schedule.FeedId,
-                        schedule.Job.StartDate, schedule.Job.EndDate, dispatch: true);
-                    foreach (var remaining in remainingPlan.Days.Where(day =>
-                        day.FeedId == schedule.FeedId && day.NeedsLocalProcessing
-                        && string.CompareOrdinal(day.ArchiveDate, schedule.Job.StartDate) >= 0
-                        && string.CompareOrdinal(day.ArchiveDate, schedule.Job.EndDate) <= 0))
+                    if (!lastResult.PendingProcessingDays.Contains(remaining.ArchiveDate))
                     {
-                        if (!lastResult.PendingProcessingDays.Contains(remaining.ArchiveDate))
-                        {
-                            lastResult.PendingProcessingDays.Add(remaining.ArchiveDate);
-                        }
+                        lastResult.PendingProcessingDays.Add(remaining.ArchiveDate);
                     }
                 }
             }
-            finally
-            {
-                // Do not let this producer survive into the next foreground acquisition pass.
-                acquisitionCancellation.Cancel();
-                await acquisition;
-            }
             if (!acquisitionLimited && lastResult?.DownloadLimited != true)
             {
-                if (lastResult is { WaitingForSpeakers: true, MissingDays.Count: 0 })
-                {
-                    return (lastResult, false, DateTimeOffset.UtcNow.AddSeconds(4).ToString("O"),
-                        "NAS labeling speakers. Watching this recording for completed labels.");
-                }
                 return (
                     lastResult,
                     false,

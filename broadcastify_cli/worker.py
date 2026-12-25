@@ -643,6 +643,7 @@ def finish_feed_schedule() -> int:
             status=str(payload["status"]),
             message=str(payload.get("message") or ""),
             next_request_at=str(payload.get("next_request_at") or ""),
+            outcome=payload.get("outcome"),
         )
     emit({"type": "feed_schedule_finished", "schedule": schedule})
     return 0
