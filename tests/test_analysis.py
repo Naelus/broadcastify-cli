@@ -757,6 +757,43 @@ def test_dense_transcript_windows_are_bounded_with_small_context_overlap() -> No
     )
 
 
+def test_saved_reports_dont_borrow_another_calls_address_or_outcome(tmp_path: Path) -> None:
+    day = date(2026, 1, 3)
+    transcript = tmp_path / "transcript.json"
+    transcript.write_text(json.dumps({"model": "test", "segments": [
+        {"start": 1, "end": 8, "text": "Dispatch two vehicle collision at Birch Road and Spruce Street. Not cleared."},
+        {"start": 51, "end": 55, "text": "Structure fire at 12 Lantern Avenue. Building cleared."},
+    ]}), encoding="utf-8")
+
+    class MixedCalls:
+        model = "mixed"
+
+        def chat_json(self, **kwargs):
+            if kwargs["schema_name"] != "police_radio_incidents":
+                return {"summary": "Dispatch reported a collision and a fire."}
+            return {"incidents": [
+                {"title": "Two vehicle collision at 12 Lantern Avenue",
+                 "summary": "Dispatch reported a two vehicle collision. Scene cleared.",
+                 "location": "12 Lantern Avenue", "event_type": "traffic_collision",
+                 "evidence_segment_ids": [0, 1], "attributes": {"outcome": "cleared"}},
+                {"title": "Structure fire", "summary": "Dispatch reported a structure fire.",
+                 "location": "12 Lantern Ave.", "event_type": "fire", "evidence_segment_ids": [1]},
+            ]}
+
+    path = tmp_path / "analysis.sqlite3"
+    with AnalysisStore(path) as store:
+        store.import_transcript("90001", day, transcript)
+        IncidentAnalyzer(store, MixedCalls()).analyze_day("90001", day)
+    with AnalysisStore(path) as store:
+        day_id = store.get_day("90001", day)["id"]
+        crash, fire = store.get_incidents_for_run(day_id, MixedCalls.model, PROMPT_VERSION)
+    assert crash["event_type"] == "traffic_collision" and crash["location"] is None
+    assert "collision" in crash["title"] and "Lantern" not in crash["title"]
+    assert "cleared" not in crash["summary"] and not crash["attributes"]
+    assert [s["segment_index"] for s in crash["evidence"]] == [0]
+    assert crash["end_seconds"] == 8 and fire["location"] == "12 Lantern Ave."
+
+
 def test_incident_validation_preserves_spoken_names_and_keeps_evidence() -> None:
     incident = IncidentAnalyzer._validate_incident(  # noqa: SLF001
         {
