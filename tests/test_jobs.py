@@ -114,6 +114,14 @@ def test_growing_today_is_batched_without_losing_downloads_or_pending_work(
         "segments": [{"start": 0, "end": 1, "text": "Retained report"}],
     }), encoding="utf-8")
     original = audio.read_bytes()
+    # File timestamps and the Windows wall clock can round differently.
+    written = datetime.fromtimestamp(transcript.stat().st_mtime).astimezone()
+    assert current_day_processing_not_before(
+        transcript, written.date(), now=written - timedelta(milliseconds=5),
+    ) == (written + timedelta(hours=2)).isoformat(timespec="seconds")
+    assert not current_day_processing_not_before(
+        transcript, written.date(), now=written - timedelta(minutes=10),
+    )  # A badly misdated file cannot pin processing.
     assert current_day_processing_not_before(
         transcript, today, now=datetime.combine(today+timedelta(days=1), time(0, 1)).astimezone(),
     ) == ""  # Midnight releases the finished day without waiting two hours.

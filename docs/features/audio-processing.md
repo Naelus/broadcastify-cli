@@ -84,7 +84,9 @@ at least 8 GiB free. This is an admission decision only: accepted clips
 stay with the worker. The last measured NAS rate is provisional. Estimates
 use the offered tail, count parallel recognition and labeling only once,
 and show staged words separately from published evidence. The two-hour
-growing-day batch interval and provider cooldowns are unchanged.
+growing-day batch interval and provider cooldowns are unchanged. A fresh
+transcript timestamp up to two seconds ahead of the local clock still
+counts as completed; larger future timestamps cannot block processing.
 
 The portable sherpa-onnx preview uses checksum-pinned public segmentation and
 embedding graphs. Long recordings are processed in 15-minute chunks with

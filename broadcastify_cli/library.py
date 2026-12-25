@@ -63,7 +63,9 @@ def current_day_processing_not_before(
             return ""
         completed = datetime.fromtimestamp(transcript.stat().st_mtime, current.tzinfo)
         due = completed + timedelta(hours=2)
-        if completed <= current < due:
+        # A fresh Windows file can lead the process clock by a tick.
+        # Tolerate only small skew; never defer a badly misdated file.
+        if completed - timedelta(seconds=2) <= current < due:
             return due.isoformat(timespec="seconds")
     except (OSError, ValueError, TypeError, AttributeError):
         pass
