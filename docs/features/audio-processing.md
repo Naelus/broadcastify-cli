@@ -70,10 +70,21 @@ CUDA limits the frame pass to seven distinct crops at once to avoid a
 large convolution workspace. Other model architectures and unverified
 runtime versions use the upstream embedding implementation.
 
-When all downloads are in and the NAS is still labeling, the schedule
-becomes eligible for a recheck after one minute. This does not change the
-two-hour growing-day batch interval, provider cooldowns or the local
-overflow path.
+While the NAS labels a clip, Windows can check that clip for readiness
+about every four seconds between ordinary schedule checks. This reads
+no audio and does not refresh source listings. Readiness is a hint, not
+approval to publish: the normal worker still checks the recording, profile,
+digest and turn bounds. Pause, cancellation and schedule ownership still
+apply. A local pickup cannot complete a larger catch-up range. On an older
+or unreachable peer the normal retry and local overflow paths remain.
+
+A free NAS gets first choice. With at least a minute of estimated queue
+delay, a new clip can instead use local CUDA below 35% GPU use and with
+at least 8 GiB free. This is an admission decision only: accepted clips
+stay with the worker. The last measured NAS rate is provisional. Estimates
+use the offered tail, count parallel recognition and labeling only once,
+and show staged words separately from published evidence. The two-hour
+growing-day batch interval and provider cooldowns are unchanged.
 
 The portable sherpa-onnx preview uses checksum-pinned public segmentation and
 embedding graphs. Long recordings are processed in 15-minute chunks with

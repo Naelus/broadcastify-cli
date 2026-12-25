@@ -241,6 +241,12 @@ Live model tensors and retained speaker results remain valid.
   configured private URL priority for source recovery. The NAS pulls only
   changed days, verifies the files, retains displaced generations under
   `.storage-versions`, and publishes the accepted recording and transcript.
+  For a growing combined MP3 larger than 256 KiB, the receiving host seeds
+  a private inode from the previous recording (Linux filesystem clone where
+  supported, otherwise a local copy). It requests the first 64 KiB and the
+  changed tail including a 64 KiB seam. If the full reconstructed digest
+  differs it fetches the complete artifact once. Only an exact match may
+  be published. Existing generations are not migrated, patched or purged.
   Completed day analysis follows by content hash. A failed copy stays in the
   journal; an enabled setting alone is not a storage receipt. A matching NAS
   version acknowledges a publication only after verifying the audio,

@@ -58,6 +58,25 @@ accounts retain the configured allowance for recent days.
 
 ## Completion and recovery
 
+Windows and the web scheduler share one completion policy for quota waits,
+deferred processing and finished ranges. A speaker-only pickup always hands
+coverage back to the schedule. A queue entry or successful probe is not a
+storage receipt.
+
+For new reports the analyzer checks the spoken place (including numbers
+and cross streets) against contiguous cited text and withholds unsupported
+locations and outcomes. Clearly different cited dispatches cannot supply
+each other's time or address. This is a conservative text check, not proof
+of an event. Keep the recording as the reference. Existing reports and
+checkpoints are not invalidated.
+
+An app-owned local model learns generation speed separately per host and
+profile. With enough fast samples, a stalled incident or daily-summary
+request can reload the model once and retry only the unfinished request.
+A valid slow response is kept; any reload waits for the next request.
+Diagnostics report output rate and available NVIDIA memory where known,
+not prompts. External servers are never restarted.
+
 The master owns acquisition, local processing, analysis and indexing. It checks
 the saved artifacts for the stages requested by the job before claiming
 completion; a worker's successful exit alone is insufficient. Downloads-only
