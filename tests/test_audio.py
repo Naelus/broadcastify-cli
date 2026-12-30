@@ -89,6 +89,14 @@ def test_current_day_append_decodes_like_a_fresh_build_and_rejects_repairs(tmp_p
         source.write_bytes(sources[0].read_bytes())
     day = date(2026, 7, 12)
     old = combine_mp3_files(tmp_path, "90001", day, source_files=sources[:3])
+    # A recording retained from a different FFmpeg build can have a different
+    # ID3 size. Change metadata without re-encoding any audio packets.
+    tagged = tmp_path / "tagged.mp3"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-i", str(old), "-c:a", "copy",
+        "-metadata", "comment=" + "archived audio " * 10, str(tagged),
+    ], check=True, timeout=15)
+    tagged.replace(old)
     receipt = tmp_path / "transcripts" / f"{old.stem}.json"
     receipt.parent.mkdir(exist_ok=True)
     receipt.write_text(json.dumps({

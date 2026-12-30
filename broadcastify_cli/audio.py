@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, BinaryIO, Iterable, Mapping, Sequence
 
 from .workfiles import work_file_owner_token
 from .workflow_eta import measure, skip_sample
@@ -585,21 +585,34 @@ def _encode_audio(
 # path. An output frame is 576 samples at 16 kHz and 16 kbit/s.
 _MP3_FRAME_BYTES = 72
 _MP3_FRAME_SECONDS = 576 / 16_000
-_MP3_HEADER_BYTES = 225  # 45 bytes of ID3 and the 180-byte FFmpeg Info frame
+
+
+def _seek_normalized_audio(stream: BinaryIO, frame: int = 0) -> None:
+    """Seek past FFmpeg's ID3v2.4 tag and Info frame to a verified packet offset."""
+    # Even the length of the encoder version varies between FFmpeg builds.
+    # ID3 stores its payload length in four seven-bit bytes, excluding this header.
+    tag = stream.read(10)
+    if tag[:6] != b"ID3\x04\x00\x00" or len(tag) != 10 or any(b & 0x80 for b in tag[6:]):
+        raise AudioCombineError("Unrecognized MP3 tag layout.")
+    size = 0
+    for byte in tag[6:]:
+        size = (size << 7) | byte
+    stream.seek(10 + size)
+    info = stream.read(180)
+    if (info[:4] != b"\xff\xf3\x58\xc0" or info[13:17] != b"Info"
+            or stream.read(4) != b"\xff\xf3\x28\xc4"):
+        raise AudioCombineError("Unrecognized normalized MP3 frame layout.")
+    stream.seek(10 + size + len(info) + frame * _MP3_FRAME_BYTES)
 
 
 def _matching_join(old: Path, tail: Path, offset: int) -> int | None:
     """Find a frame-aligned overlap including both sides of the bit reservoir."""
     with old.open("rb") as a, tail.open("rb") as b:
-        for handle in (a, b):
-            header = handle.read(_MP3_HEADER_BYTES + 4)
-            if header[58:62] != b"Info" or header[-4:] != b"\xff\xf3\x28\xc4":
-                return None
         # Compare about one second at a time, allowing the encoder to
         # warm up. Place the seam inside identical encoded audio.
         frames = 32
-        a.seek(_MP3_HEADER_BYTES + offset * _MP3_FRAME_BYTES)
-        b.seek(_MP3_HEADER_BYTES)
+        _seek_normalized_audio(a, offset)
+        _seek_normalized_audio(b)
         for start in range(0, 3_200, frames):
             block = b.read(frames * _MP3_FRAME_BYTES)
             if len(block) != frames * _MP3_FRAME_BYTES:
@@ -613,21 +626,20 @@ def _joined_frames_match(
     old: Path, tail: Path, joined: Path, offset: int, seam: int,
 ) -> bool:
     """Check every packet: even one skipped or duplicated frame invalidates a seek."""
-    if joined.stat().st_size != tail.stat().st_size + offset * _MP3_FRAME_BYTES:
-        return False
-    with joined.open("rb") as result:
-        result.seek(_MP3_HEADER_BYTES)
-        for source, start, length in (
-            (old, 0, (offset + seam) * _MP3_FRAME_BYTES),
-            (tail, seam, tail.stat().st_size - _MP3_HEADER_BYTES - seam * _MP3_FRAME_BYTES),
-        ):
-            with source.open("rb") as expected:
-                expected.seek(_MP3_HEADER_BYTES + start * _MP3_FRAME_BYTES)
-                while length > 0:
-                    chunk = expected.read(min(length, 1024 * 1024))
-                    if not chunk or chunk != result.read(len(chunk)):
-                        return False
-                    length -= len(chunk)
+    with old.open("rb") as a, tail.open("rb") as b, joined.open("rb") as result:
+        _seek_normalized_audio(a)
+        _seek_normalized_audio(b, seam)
+        _seek_normalized_audio(result)
+        prefix = (offset + seam) * _MP3_FRAME_BYTES
+        suffix = tail.stat().st_size - b.tell()
+        if suffix <= 0 or joined.stat().st_size - result.tell() != prefix + suffix:
+            return False
+        for expected, length in ((a, prefix), (b, suffix)):
+            while length > 0:
+                chunk = expected.read(min(length, 1024 * 1024))
+                if not chunk or chunk != result.read(len(chunk)):
+                    return False
+                length -= len(chunk)
         return not result.read(1)
 
 
