@@ -721,7 +721,7 @@ def test_llama_loader_path_is_scoped_and_prefers_executable_siblings(
 
 
 def test_legacy_llama_model_reuses_main_gguf_from_older_hub_snapshot(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hub = tmp_path / "hub"
     model_root = hub / "models--ggml-org--gemma-4-12B-it-GGUF"
@@ -740,6 +740,13 @@ def test_legacy_llama_model_reuses_main_gguf_from_older_hub_snapshot(
         main_model,
         legacy,
     )
+    # A container can have an empty Hub and a populated llama.cpp volume.
+    monkeypatch.setenv("LLAMA_CACHE", str(hub))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    assert resolve_local_llama_model(legacy) == (main_model, legacy)
 
 
 def test_qwen_reuses_only_a_complete_local_snapshot(tmp_path: Path) -> None:
@@ -951,6 +958,12 @@ def test_incident_validation_caps_medical_priority_and_removes_uncertain_welfare
 
 
 def test_daily_summary_rejects_unsupported_outcome_language() -> None:
+    check = IncidentAnalyzer._daily_summary_grounding_issues
+    assert not check(
+        "A 911 call was reported. Reports lack stated locations or confirmed dispositions.",
+        {1}, 1,
+    )
+    assert check("A total of 911 calls were reported.", {1}, 1)
     issues = IncidentAnalyzer._daily_summary_grounding_issues(  # noqa: SLF001
         "A shots-fired report was later identified as fireworks.",
         {1},
@@ -1735,6 +1748,12 @@ def test_weekly_summary_covers_available_days_and_is_cached(tmp_path: Path) -> N
         resumed = summarizer.summarize("90001", date(2026, 7, 12))
 
         assert store.stats()["weekly_summaries"] == 1
+        assert client.calls == calls_after_first
+
+        client.chat_text = lambda **kwargs: "Two calls mentioned possible shots. " * 60
+        fallback = summarizer.summarize("90001", date(2026, 7, 12), force=True)
+        assert "2 of 7" in fallback["summary"] and "archive offset 00:00:10" in fallback["summary"]
+        assert len(fallback["summary"].split()) <= 250
 
     assert first["days_available"] == 2
     assert first["days_expected"] == 7
@@ -1742,4 +1761,3 @@ def test_weekly_summary_covers_available_days_and_is_cached(tmp_path: Path) -> N
     assert first["incident_count"] == 2
     assert first["cached"] is False
     assert resumed["cached"] is True
-    assert client.calls == calls_after_first

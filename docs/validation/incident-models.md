@@ -38,6 +38,35 @@ margin; its lower-bit Qwen build is not the CUDA configuration below. Nano
 left roughly 6 GiB of available system memory in the extraction run. The
 earlier larger, strictly graded comparison remains relevant to saved reports.
 
+### What can stay on a storage node?
+
+A separate read-only trial ran the same hash-verified Gemma Q4_0 on an
+integrated Radeon 890M using the existing container and on the Windows
+RTX 3090. The three retained excerpts were checked for identical prompt
+hashes on both hosts. No inference listener was exposed on the network.
+
+| Evidence | Windows extraction | Storage node extraction | Matching output |
+|---|---:|---:|---|
+| Three scripted cases and two chatter controls | 31.22 s | 175.82 s | Same 11/12 activities and two empty controls |
+| Three retained excerpts | 25.50 s | 148.07 s | Same seven categories and cited segment sets |
+
+This did not prove identical prose, sustained throughput, or wall energy.
+The integrated sensor and the discrete board counter cover different
+components. The result supports exploring queued background inference,
+not blocking interactive work or moving the live model onto the NAS.
+The storage and speaker workers did not need a model-provider change.
+
+The existing compatible client also completed extraction and both kinds
+of briefs against loopback Strata. The native compatible request settings
+differ from the controlled comparison: on the seven excerpts stock Qwen
+returned 21 reports in 24.58 s with four cross-anchor reports. The daily
+trial exposed a validator bug: the singular phrase “a 911 call” was
+being read as a total. With that fixed, all three daily Qwen briefs passed,
+as did the Gemma and Nano runs. On the weekly trial, Gemma stayed below
+250 words; Qwen and Nano exceeded that budget. The new weekly check falls
+back to counts and timed examples instead of publishing unsupported or
+overlong prose. This trial did not justify a new default.
+
 ### Short decoder loops
 
 A staged merge of 16 selected loop clips and nine silent controls used

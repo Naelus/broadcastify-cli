@@ -988,7 +988,7 @@ def find_llama_server() -> str | None:
 def huggingface_hub_cache_roots(
     environment: Mapping[str, str] | None = None,
 ) -> tuple[Path, ...]:
-    """Return Hugging Face Hub roots in the same precedence used by its clients."""
+    """Prefer Hub caches, then reuse llama.cpp's Hub-format snapshots offline."""
 
     values = os.environ if environment is None else environment
     candidates: list[Path] = []
@@ -1003,6 +1003,8 @@ def huggingface_hub_cache_roots(
             Path(values["XDG_CACHE_HOME"]).expanduser() / "huggingface" / "hub"
         )
     candidates.append(Path.home() / ".cache" / "huggingface" / "hub")
+    if values.get("LLAMA_CACHE"):
+        candidates.append(Path(values["LLAMA_CACHE"]).expanduser())
 
     roots: list[Path] = []
     seen: set[str] = set()
@@ -1268,7 +1270,9 @@ class LlamaServerProcess:
             # Leave room for display clients and other GPU work. Older servers
             # ignore this setting; respect an operator's explicit fit margin.
             environment.setdefault("LLAMA_ARG_FIT_TARGET", "2048")
-        self.model_path, self.effective_model = resolve_local_llama_model(self.model)
+        self.model_path, self.effective_model = resolve_local_llama_model(
+            self.model, cache_roots=huggingface_hub_cache_roots(environment),
+        )
         model_arguments = (
             ["--model", str(self.model_path)]
             if self.model_path is not None
@@ -2618,6 +2622,10 @@ class IncidentAnalyzer:
         unsupported_counts: set[int] = set()
         for match in count_pattern.finditer(summary):
             raw = match.group("count").lower()
+            # "a 911 call" describes the type of call, not the number of
+            # incidents. Still check quantities such as "911 calls".
+            if raw == "911" and match[0].casefold().split()[1:] == ["call"]:
+                continue
             count = int(raw) if raw.isdigit() else count_words[raw]
             if count > incident_count:
                 unsupported_counts.add(count)
@@ -2636,9 +2644,11 @@ class IncidentAnalyzer:
         )
         unsupported_outcomes: set[str] = set()
         for match in outcome_pattern.finditer(summary):
+            prefix = summary[max(0, match.start() - 72) : match.start()]
             if re.search(
-                r"\b(?:no|not)\s*$",
-                summary[max(0, match.start() - 8) : match.start()],
+                r"\b(?:no|not|without|lack(?:s|ing)?|none of (?:these|the) (?:entries|reports) represent)"
+                r"(?:\s+(?:stated\s+|further\s+)?(?:locations?|details)\s+or)?\s*$",
+                prefix,
                 flags=re.I,
             ):
                 continue
@@ -2936,14 +2946,20 @@ class WeeklySummaryAnalyzer:
                 "\n\nThe previous summary was empty. Return a non-empty 150-250 word brief "
                 "with Coverage, Serious Reported Events, Patterns, Day-by-Day, and Limitations sections."
             )
-        if not summary:
+        # A weekly answer is free text. Apply the same evidence checks as a
+        # daily brief before saving it. Don't truncate an event mid-sentence
+        # or spend another full generation to correct an overlong answer.
+        summary = self._plain_text(summary)
+        if not summary or len(summary.split()) > 250 or IncidentAnalyzer._daily_summary_grounding_issues(
+            summary, incident_ids, len(incidents),
+            [f"{item['title']} {item['summary']} {item.get('location') or ''}" for item in incidents],
+        ):
             self.progress(
-                "The local model returned an empty weekly brief twice; using the deterministic evidence summary."
+                "The weekly brief was empty, too long or unsupported; using the deterministic evidence summary."
             )
             summary = self._fallback_summary(
                 len(days), missing_dates, len(incidents), serious_count, notable, category_counts
             )
-        summary = self._plain_text(summary)
         notable_ids = [
             int(value["id"]) for value in notable[:10] if int(value["id"]) in incident_ids
         ]
@@ -3032,10 +3048,14 @@ class WeeklySummaryAnalyzer:
                 category_counts.items(), key=lambda item: (-item[1], item[0])
             )[:6]
         ) or "no supported event categories"
-        events = "; ".join(
-            f"I{value['id']} on {value['archive_date']}: {value['title']}"
-            for value in notable[:8]
-        ) or "No supported notable incidents were saved"
+        examples = []
+        for value in notable[:6]:
+            when = format_archive_time(value, float(value["start_seconds"]))
+            title = value["title"]
+            if len(title.split()) > 16:
+                title = value["event_type"].replace("_", " ")
+            examples.append(f"I{value['id']} on {when}: {title}")
+        events = "; ".join(examples) or "No supported notable incidents were saved"
         coverage = f"Includes {days_available} of 7 requested days"
         if missing_dates:
             coverage += f"; missing {', '.join(missing_dates)}"
