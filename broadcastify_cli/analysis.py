@@ -134,6 +134,7 @@ _INCIDENT_SUPPORT_STOP_WORDS = {
 }
 _MAX_INCIDENT_EVIDENCE_GAP_SECONDS = 600.0
 _MAX_INCIDENT_CITATIONS = 12
+_INJURY_SEVERITY = re.compile(r"\blife[\s‑–-]*threatening\b", re.I)
 _UNKNOWN_INJURIES = re.compile(
     r"\b(?:injur(?:ies|y status)\s+(?:are |is )?(?:unknown|not known|unclear)"
     r"|(?:unknown|unclear) injur(?:ies|y status))\b", re.I,
@@ -560,7 +561,9 @@ def _remove_uncertain_welfare_location_suffix(
 
 def normalize_event_type(text: str, fallback: str) -> str:
     """Correct only clear category contradictions using evidence phrases."""
-    value = text.lower()
+    # A medical severity descriptor is not a threat against another person.
+    # Keep the rest so a collision or an actual threat still takes precedence.
+    value, severity = _INJURY_SEVERITY.subn("", text.lower())
     if re.search(
         r"(?:"
         r"\bstolen\b.{0,24}\b(?:car|vehicle|truck|suv|van)\b"
@@ -750,6 +753,8 @@ def normalize_event_type(text: str, fallback: str) -> str:
     for event_type, phrases in rules:
         if any(phrase in value for phrase in phrases):
             return event_type
+    if severity:
+        return "medical"
     return fallback if fallback in {"other", "unknown", "suspicious_activity"} else "other"
 
 
@@ -781,7 +786,7 @@ def _incident_support_keywords(value: object) -> set[str]:
     """Return conservative lexical anchors used to audit model claims."""
 
     values: set[str] = set()
-    for word in _INCIDENT_SUPPORT_WORD.findall(str(value or "").lower()):
+    for word in _INCIDENT_SUPPORT_WORD.findall(_INJURY_SEVERITY.sub("", str(value or "").lower())):
         if len(word) < 3 or word in _INCIDENT_SUPPORT_STOP_WORDS:
             continue
         values.add(word)
@@ -2336,6 +2341,15 @@ class IncidentAnalyzer:
             location = None
         title = _without_unanchored_names(title, evidence_text) or "Reported activity"
         summary = _without_unanchored_names(summary, evidence_text) or title
+        if "responded to" in summary.lower() and not _affirmed(
+            r"responded|en route|arrived|on (?:the )?scene|on (?:our|my|their) way", evidence_text
+        ):
+            # A call for service alone doesn't put a unit at the scene.
+            summary = re.sub(
+                r"^(?:police(?: officers?)?|officers?|(?:troop \w+ )?units?(?: \d+)?|"
+                r"deputies|firefighters?|crews?|medics?|EMS) responded to\s+",
+                "Radio traffic reported: ", summary, flags=re.I,
+            )
         if _UNKNOWN_INJURIES.search(evidence_text) and not re.search(
             r"\b(?:injur\w*|hurt)\b", _UNKNOWN_INJURIES.sub("", evidence_text), re.I
         ):

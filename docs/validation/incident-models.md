@@ -81,6 +81,26 @@ spanned at least 30 minutes. Shorter citations are not proof of accuracy:
 the new 12-line limit bounds the amount of unrelated traffic a model can
 attach to a new report. It is not a reason to discard older reports.
 
+On four deliberately busy windows (393–508 lines), three original Gemma
+requests hit the length limit, one twice. Replaying the same inputs with
+early subdivision and the new checks gave the following results:
+
+| Local extraction | Seconds | GPU Wh | Supported / unsupported / unclear |
+|---|---:|---:|---:|
+| Gemma, previous window policy including retries | 490.58 | 48.17 | 13 / 6 / 4 |
+| Gemma, early quarters | 250.79 | 24.25 | 23 / 7 / 2 |
+| Qwen4 stock via Strata, early halves | 126.92 | 12.01 | 21 / 31 / 24 |
+
+All 16 Gemma quarters and eight Qwen halves completed without truncation.
+One original window was faster unsplit (25 vs 64 seconds) but produced
+only one report. Splitting also made two smaller controls of 282 and 363
+lines slower (24–26 vs 40–59 seconds); the default keeps those intact.
+The threshold was chosen after inspection. One busy case overlaps the
+ten-window sample above. The same reviewer screened masked claims and
+reused judgments for identical reports. These diagnostics precede the
+last checks for attempted stops, responder actions and injury severity.
+They are not independent recall estimates or whole-pipeline timings.
+
 On three daily briefs and one weekly brief, shortening the requested prose
 and attaching examples from the stored timeline cut total generation from
 32.00 s to 20.51 s (3.11 to 1.98 GPU Wh). All four results fit 250 words
@@ -104,6 +124,12 @@ The integrated sensor and the discrete board counter cover different
 components. The result supports exploring queued background inference,
 not blocking interactive work or moving the live model onto the NAS.
 The storage and speaker workers did not need a model-provider change.
+
+An isolated candidate run reused the cached model with the database open
+read-only. The model process opened the render device and GPU utilization
+averaged 92.7% over 250 samples. The local category totals matched a
+separate enumeration of 931 reports, and all 931 displayed times matched
+the recording timeline. No database changes were made.
 
 The existing compatible client also completed extraction and both kinds
 of briefs against loopback Strata. The native compatible request settings

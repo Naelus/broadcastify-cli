@@ -80,6 +80,10 @@ retaining the supported description. Unsupported assertions of those actions
 in the description are grounds to reject the report. A collision described
 as “injuries unknown” must not become “with injuries” or “with no injuries”
 solely on the basis of that phrase.
+Injury severity such as “non-life-threatening” does not establish a threat.
+An instruction to stop a vehicle is not evidence that a traffic stop occurred.
+Common unsupported response phrases such as “Officers responded to” are
+recast as reports when the cited lines contain no evidence of a response.
 This is a limited text check, not identity verification or a redaction of the
 original transcript.
 

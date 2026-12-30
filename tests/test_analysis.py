@@ -879,6 +879,7 @@ def test_incident_validation_preserves_spoken_names_and_keeps_evidence() -> None
     assert incident["event_type"] == "trespassing"
     assert "Logan Spangler" in incident["title"]
     assert "Logan Spangler" in incident["summary"]
+    assert "responded" not in incident["summary"]
     assert incident["attributes"]["subject_name"] == "Logan Spangler"
     assert "Logan Spangler" in incident["evidence"][0]["text"]
 
@@ -1166,6 +1167,14 @@ def test_dispatch_details_do_not_establish_a_robbery_stop_or_injuries() -> None:
     updated = report("traffic_collision", "Single car rollover", "Single car rollover with injuries.",
                      quote + " Update: driver has injuries.")
     assert updated and "with injuries" in updated["summary"]
+
+    quote = "Medic transported a patient with non-life threatening injuries."
+    medical = report("medical", "Patient transport", quote, quote)
+    assert medical and medical["event_type"] == "medical"
+    assert report("threats", "Threatening a patient", "Medic threatening a patient.", quote) is None
+    actual = "Officers responded to threats against a patient."
+    both = report("threats", "Threats against a patient", actual, actual + " " + quote)
+    assert both and both["event_type"] == "threats" and "responded" in both["summary"]
 
 
 def test_incident_normalization_marks_radio_report_and_caps_coarse_asr_confidence() -> None:
