@@ -2354,7 +2354,7 @@ class IncidentAnalyzer:
             ("robbery", r"\b(?:robber(?:y|ies)|robb(?:ed|ing))\b",
              r"\b(?:robber(?:y|ies)|robb(?:ed|ing)|mugg(?:ed|ing)|hold-?up)\b"),
             ("traffic_stop", r"\b(?:traffic|vehicle) stops?\b",
-             r"\b(?:stop(?:s|ped|ping)?|pull(?:ed|ing)? (?:\w+ )?over)\b"),
+             r"\b(?:(?:traffic|vehicle|on a) stops?|pulled (?:\w+ )?over)\b"),
         ):
             if re.search(support, evidence_text, re.I):
                 continue

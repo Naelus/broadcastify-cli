@@ -1154,8 +1154,10 @@ def test_dispatch_details_do_not_establish_a_robbery_stop_or_injuries() -> None:
 
     quote = "Green pickup on the west ramp."
     assert report("traffic_stop", "Traffic stop", "Traffic stop of a green pickup.", quote) is None
+    request = "Try to stop the green pickup on the west ramp."
+    assert report("traffic_stop", "Traffic stop", "Traffic stop of a green pickup.", request) is None
     actual = report("traffic_stop", "Traffic stop", "Traffic stop of a green pickup.",
-                    "Traffic stop. " + quote)
+                    request + " Update: I'm on a traffic stop with the green pickup.")
     assert actual and actual["event_type"] == "traffic_stop"
 
     quote = "Single car rollover, injuries unknown."
