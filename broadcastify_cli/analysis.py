@@ -350,6 +350,34 @@ def private_person_names(value: object) -> tuple[str, ...]:
     return tuple(sorted(names, key=lambda item: (-len(item), item.lower())))
 
 
+_NAMED_PERSON = re.compile(
+    r"\b(?i:named|name is)\s+(?P<name>[A-Z][A-Za-z'’-]{1,30}"
+    r"(?:\s+[A-Z][A-Za-z'’-]{0,30}){0,2})\b(?:\.(?=\s+[a-z]))?"
+)
+_PERSON_NAME_FIELDS = {"name", "person_name", "subject_name", "caller_name", "suspect_name", "victim_name"}
+
+
+def _supported_name(name: str, evidence: str) -> bool:
+    """A matching street, business or phonetic fragment alone isn't a named person."""
+    value = name.casefold().strip(" .")
+    return bool(value) and (
+        any(value == person.casefold() for person in private_person_names(evidence))
+        or bool(re.search(
+            rf"\b(?:named|name (?:is|of)|friend,|complainant,)\s+{re.escape(value)}\b"
+            rf"|\b{re.escape(value)}(?:['’]s|,|\s+is)?\s+(?:having trouble|wearing|"
+            r"male|female|(?:he|she) (?:said|reported|called))\b",
+            evidence, re.I,
+        ))
+    )
+
+
+def _without_unanchored_names(claim: str, evidence: str) -> str:
+    def omit(match: re.Match[str]) -> str:
+        return match[0] if _supported_name(match["name"], evidence) else ""
+
+    return re.sub(r"\s+([.,;:])", r"\1", _NAMED_PERSON.sub(omit, claim)).strip()
+
+
 def redact_public_text(
     value: object,
     *,
@@ -2277,10 +2305,14 @@ class IncidentAnalyzer:
             title = _without_place(title, location, evidence_text, fallback)
             summary = _without_place(summary, location, evidence_text, title)
             location = None
+        title = _without_unanchored_names(title, evidence_text) or "Reported activity"
+        summary = _without_unanchored_names(summary, evidence_text) or title
         attributes = {
             key: value for key, value in attributes.items()
             if isinstance(value, (int, float, str)) and not isinstance(value, bool)
             and _cited_phrase(str(value), evidence_segments)
+            and (str(key).casefold() not in _PERSON_NAME_FIELDS
+                 or _supported_name(str(value), evidence_text))
             and _remove_unsupported_outcome_sentences(str(value), evidence_text) == str(value)
         }
         if "arson" not in evidence_text.lower():
@@ -3367,6 +3399,46 @@ def _answer_statements_are_cited(
         )
         for statement in material
     )
+
+
+def local_report_counts(
+    store: AnalysisStore, feed_id: str, start_date: date, end_date: date,
+    question: str, coverage: dict[str, Any],
+) -> dict[str, Any] | None:
+    """An explicit whole-range request, never a guess about a filtered question."""
+    request = " ".join(question.casefold().split()).rstrip("?.")
+    if request not in {
+        "report counts", "report counts by category", "show report counts by category",
+        "how many reports are in this range", "how many reports by category",
+    }:
+        return None
+    dates = coverage["analyzed_dates"]
+    counts = store.report_counts(feed_id, dates, PROMPT_VERSION)
+    total = sum(counts.values())
+    if dates:
+        heading = (f"{total} extracted reports across {len(dates)} of "
+                   f"{coverage['requested_day_count']} requested days with analysis")
+    else:
+        heading = "No days in this range have completed report analysis"
+    records = [{
+        "evidence_id": "P1", "kind": "total", "label": "extracted reports",
+        "count": total if dates else None, "analyzed_dates": dates, "description": heading,
+    }]
+    lines = [heading + " [P1]."]
+    for i, (category, count) in enumerate(counts.items(), 2):
+        label = category.replace("_", " ")
+        description = f"{label.capitalize()}: {count}"
+        records.append({"evidence_id": f"P{i}", "kind": "category", "label": label,
+                        "count": count, "description": description})
+        lines.append(f"{description} [P{i}]")
+    answer = "\n".join(lines)
+    store.save_qa(feed_id, start_date, end_date, question, answer, records, "local-report-counts")
+    limitations = ["Counts reflect extracted radio reports, not confirmed events. Feeds may omit or delay traffic."]
+    if len(dates) < coverage["requested_day_count"]:
+        limitations.append("Unanalyzed days are excluded, not counted as quiet. Analyzed dates: "
+                           + _coverage_ranges_text(coverage, "analyzed_ranges", "analyzed_dates") + ".")
+    return {"answer": answer, "evidence_ids": [r["evidence_id"] for r in records],
+            "limitations": limitations, "retrieved": [], "patterns": records, "coverage": coverage}
 
 
 class RangeQuestionAnswerer:

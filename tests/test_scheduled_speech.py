@@ -114,7 +114,10 @@ def test_staged_tail_replays_empty_turn_once_at_the_original_time(tmp_path: Path
     audio = recording(tmp_path, 2)
     sha = stable_file_sha256(audio)
     job = dict(audio=sha, offset=255, duration=345)
-    model._asr = SimpleNamespace(transcribe=lambda *a, **k: decoded([(80, 81, " last")], 345))
+    # Fast decoder loops are not reports. A slower repeated radio call is real evidence.
+    tail = ([(80, 81, " last")] + [(90, 91, " fire")] * 16
+            + [(100, 102, " crash")] * 20 + [(110 + i, 111 + i, " check") for i in range(12)])
+    model._asr = SimpleNamespace(transcribe=lambda *a, **k: decoded(tail, 345))
     assert fresh().stage_words(audio, job, lambda: model)
     prepared = nas_speech.PreparedSpeakers(sha, 255, 1, [
         SpeakerTurn(4, 10, "A"), SpeakerTurn(40, 46, "B"), SpeakerTurn(40, 46, "B"),
@@ -126,18 +129,22 @@ def test_staged_tail_replays_empty_turn_once_at_the_original_time(tmp_path: Path
         calls.append(len(samples) / 16000)
         if calls[-1] == 8.5:
             return decoded([(1, 2, " false"), (2, 3, " alarm")], 8.5, voiced=0)
+        if calls[-1] == 2.5:
+            return decoded([(.1, .3, " before"), (.8, 1, " blue"), (1, 1.6, " vehicle")], 2.5, voiced=2)
+        if calls[-1] == 3.5:
+            return decoded([(1, 1.5, " crash")] * 16, 3.5, voiced=2)
         return decoded([(0, .2, " padding"), (1, 2, " missed"), (2, 3, " call")], 7.5, voiced=6)
 
     model._asr = SimpleNamespace(transcribe=replay)
     assert fresh().finish_staged(audio, prepared, load=lambda: model) == transcript
     result = json.loads(transcript.read_bytes())
-    assert sorted(calls) == [7.5, 8.5]
+    assert sorted(calls) == [2.5, 3.5, 7.5, 8.5]
     assert result["words"][:1] == original
-    assert result["text"] == "first missed call last"
-    assert [w["start"] for w in result["words"]] == [1, 295.25, 296.25, 335]
+    assert result["text"] == "first missed call last blue vehicle" + " check" * 12
+    assert [w["start"] for w in result["words"][:6]] == [1, 295.25, 296.25, 335, 345.05, 345.25]
     assert result["words"][1]["speaker"] == "T285:B"
-    assert result["asr_metadata"]["gap_recovery"]["recovered"] == 1
-    assert model.transcribe_file(audio) == transcript and len(calls) == 2
+    assert result["asr_metadata"]["gap_recovery"]["recovered"] == 2
+    assert model.transcribe_file(audio) == transcript and len(calls) == 4
 
 
 def test_nas_pairs_refreshes_then_overflows_and_rejects_wrong_results(tmp_path: Path, monkeypatch) -> None:

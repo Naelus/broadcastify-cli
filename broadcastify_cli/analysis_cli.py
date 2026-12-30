@@ -13,6 +13,7 @@ from .analysis import (
     PROMPT_VERSION,
     IncidentAnalyzer,
     RangeQuestionAnswerer,
+    local_report_counts,
     SemanticIndexer,
     WeeklySummaryAnalyzer,
     discover_day_paths,
@@ -260,25 +261,19 @@ def ask(
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-        indexer = None
-        if semantic:
-            indexer = SemanticIndexer(store, model=embedding_model)
-            indexed = indexer.index_missing(feed_id=feed_id, start_date=start_date, end_date=end_date,
-                archive_dates=coverage["question_ready_dates"])
-            if indexed:
-                console.print(f"Indexed {indexed} new transcript passages.")
-        with open_analysis_client(provider_settings) as client:
-            result = RangeQuestionAnswerer(
-                store,
-                client,
-                indexer=indexer,
-            ).ask(
-                feed_id,
-                start_date,
-                end_date,
-                question,
-                coverage=coverage,
-            )
+        result = local_report_counts(store, feed_id, start_date, end_date, question, coverage)
+        if result is None:
+            indexer = None
+            if semantic:
+                indexer = SemanticIndexer(store, model=embedding_model)
+                indexed = indexer.index_missing(feed_id=feed_id, start_date=start_date, end_date=end_date,
+                    archive_dates=coverage["question_ready_dates"])
+                if indexed:
+                    console.print(f"Indexed {indexed} new transcript passages.")
+            with open_analysis_client(provider_settings) as client:
+                result = RangeQuestionAnswerer(store, client, indexer=indexer).ask(
+                    feed_id, start_date, end_date, question, coverage=coverage,
+                )
     console.print(result["answer"])
     console.print("[dim]Coverage: " + str(coverage["summary"]) + "[/dim]")
     if result["limitations"]:

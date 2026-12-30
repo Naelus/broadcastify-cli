@@ -9,6 +9,16 @@ for both question and answer. The response reports sampling when examples
 are reduced; coverage and aggregate counts still include analyzed days with
 no reported incidents.
 
+In **Review & ask**, choose a date range, select **Report counts**, then
+send the question. The web equivalent is **Report counts by category**.
+Typing `Show report counts by category.` works in either client or the CLI.
+This request counts the current extracted reports for analyzed days in SQLite,
+including categories outside the model's top eight. It skips embeddings and
+generation, and saves the counts and analyzed dates with the Q&A record.
+Unanalyzed days are not zeros. A transcript alone cannot establish the number
+of reports. These are extracted reports, not confirmed events or outcomes;
+archive times may reflect delayed or selective broadcasts.
+
 The analysis layer imports timestamped transcripts into SQLite, indexes passages
 for retrieval, extracts structured incidents, writes daily and weekly briefs,
 answers date-range questions, and prepares exact evidence clips.
@@ -58,6 +68,10 @@ Category/priority contradictions are normalized from evidence. Unsupported
 outcome sentences are removed or the incident is rejected. A narrow deterministic
 critical-phrase pass can recover an explicitly spoken high-salience event that
 the model omitted, but it must cite the exact matching segment.
+New reports also check explicit model-generated name attributions against
+person context in the cited words. A place or fragment alone is not enough.
+This is a limited text check, not identity verification or a redaction of the
+original transcript.
 
 ## Summaries and questions
 

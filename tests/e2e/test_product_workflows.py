@@ -1246,3 +1246,15 @@ def test_month_and_entire_feed_hotspot_question_is_coverage_grounded(
     assert saved[0]["question"] == "Where and when are the recurring hot spots?"
     assert "Cited event dates and times (archive time):" in saved[0]["answer"]
     assert saved[0]["model"] == client.model
+
+    # The real worker must be able to count the same partial month offline,
+    # without the model and retrieval doubles in this process.
+    counted = _run_worker(tmp_path, library_root, database, "ask", payload={
+        "feed_id": feed_id, "output_dir": str(library_root),
+        "start_date": "2026-07-01", "end_date": "2026-07-31",
+        "question": "Show report counts by category.",
+    })[-1]["result"]
+    assert "2 extracted reports across 2 of 31" in counted["answer"]
+    assert "Shots fired: 2 [P2]" in counted["answer"]
+    assert counted["patterns"][0]["analyzed_dates"] == month["analyzed_dates"]
+    assert counted["coverage"]["evidence_update_dates"] == [first_date.isoformat()]

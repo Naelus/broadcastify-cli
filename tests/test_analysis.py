@@ -871,6 +871,21 @@ def test_incident_validation_preserves_spoken_names_and_keeps_evidence() -> None
     assert "Logan Spangler" in incident["evidence"][0]["text"]
 
 
+def test_street_fragment_does_not_identify_a_person_in_a_report() -> None:
+    evidence = "River. T. Having trouble with a roommate."
+    incident = IncidentAnalyzer._validate_incident(
+        {"event_type": "disturbance", "title": "Roommate trouble involving a person named River",
+         "summary": "A person named River T. reported trouble with a roommate.",
+         "attributes": {"subject_name": "River"}, "evidence_segment_ids": [1]},
+        {1}, {1: {"segment_index": 1, "start_seconds": 4, "end_seconds": 8,
+                  "text": evidence, "speaker": None}},
+    )
+    assert incident is not None and "roommate" in incident["summary"]
+    assert "River" not in incident["title"] + incident["summary"]
+    assert "subject_name" not in incident["attributes"]
+    assert incident["evidence"][0]["text"] == evidence
+
+
 def test_public_text_preserves_names_by_default_but_masks_high_risk_identifiers() -> None:
     text, changed = redact_public_text(
         "Trouble with Logan Spangler; caller 309-555-0123, DOB 1/2/1980."

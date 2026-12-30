@@ -191,7 +191,7 @@
         </div>
         <div class="two-column review-columns">
           <div class="card padded">
-            <div class="section-heading"><div><h2>Ask the archive</h2><p>Retrieved transcript passages and incident records support the answer.</p></div></div>
+            <div class="section-heading"><div><h2>Ask the archive</h2><p>Report counts use local records only. Times are archive times; the feed may delay or omit traffic.</p></div></div>
             <form id="askForm" class="form-stack">
               <div class="form-grid two">
                 <label><span>Calendar month</span><input id="askMonth" type="month"></label>
@@ -204,6 +204,7 @@
                 <label><span>Through</span><input id="askEndDate" type="date" required></label>
               </div>
               <label><span>Question</span><textarea id="askQuestion" rows="4" required placeholder="What serious calls were reported, and which remained unconfirmed?"></textarea></label>
+              <button class="button secondary" id="askReportCountsButton" type="button">Report counts by category</button>
               <button class="button secondary" id="askFeedHotspotsButton" type="button">Prepare a whole-feed hot-spots question</button>
               <button class="button primary" type="submit">Ask with cited evidence</button>
             </form>

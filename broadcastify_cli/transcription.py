@@ -125,20 +125,22 @@ class _SpeakerIndex:
         return speaker_for_interval(start, end, self.turns[first:stop], margin)
 
 
+def _word_groups(
+    words: Sequence[TranscriptWord], max_gap: float = 1.5
+) -> Iterable[list[TranscriptWord]]:
+    group: list[TranscriptWord] = []
+    for word in words:
+        if group and (word.speaker != group[-1].speaker or word.start - group[-1].end > max_gap):
+            yield group
+            group = []
+        group.append(word)
+    if group:
+        yield group
+
+
 def group_words(
     words: Sequence[TranscriptWord], max_gap: float = 1.5
 ) -> list[TranscriptSegment]:
-    if not words:
-        return []
-
-    grouped: list[list[TranscriptWord]] = [[words[0]]]
-    for word in words[1:]:
-        previous = grouped[-1][-1]
-        if word.speaker == previous.speaker and word.start - previous.end <= max_gap:
-            grouped[-1].append(word)
-        else:
-            grouped.append([word])
-
     return [
         TranscriptSegment(
             start=group[0].start,
@@ -146,7 +148,7 @@ def group_words(
             text="".join(word.text for word in group).strip(),
             speaker=group[0].speaker,
         )
-        for group in grouped
+        for group in _word_groups(words, max_gap)
     ]
 
 
@@ -236,6 +238,17 @@ def _is_localized_repetition_collapse(text: str) -> bool:
     if len(tokens) < 50:
         return False
     return len(set(tokens)) / len(tokens) <= 0.12
+
+
+def _rapid_word_loop(text: str, seconds: float) -> bool:
+    """Only a short, exact cycle at an implausible rate, not repeated radio traffic."""
+    if len(text) < 22:
+        return False
+    tokens = re.findall(r"\w+", text.casefold())
+    n = len(tokens)
+    if n < max(12, 8 * seconds):
+        return False
+    return any(tokens[size:] == tokens[:-size] for size in range(1, min(8, n // 4) + 1))
 
 
 def transcript_quality_report(texts: Sequence[str]) -> dict[str, object]:
@@ -600,6 +613,9 @@ def _decode_speech_tail(ffmpeg: str, path: Path, offset: float):
     return samples
 
 
+_MAX_SPEECH_REPLAYS = 64
+
+
 def _empty_speaker_clips(
     turns: Sequence[SpeakerTurn], speech: TimedSpeech, tail_start: float,
 ) -> list[tuple[float, float]]:
@@ -622,9 +638,42 @@ def _empty_speaker_clips(
             continue
         clips.append((start, end))
         # A broken speaker track must not turn a refresh into another full pass.
-        if len(clips) == 64:
+        if len(clips) == _MAX_SPEECH_REPLAYS:
             break
     return clips
+
+
+def _isolate_word_loops(
+    words: list[TranscriptWord], duration: float, tail_start: float,
+    clips: list[tuple[float, float]], metadata: dict[str, object],
+) -> list[TranscriptWord]:
+    """Remove only the offending group; keep its neighbors even at shared timestamps."""
+    kept = []
+    loops = []
+    for group in _word_groups(words):
+        start, end = group[0].start, group[-1].end
+        if end >= tail_start and _rapid_word_loop("".join(w.text for w in group), end - start):
+            loops.append((start, end))
+        else:
+            kept.extend(group)
+    if not loops:
+        return words
+
+    # Empty-turn candidates already exclude all original word intervals.
+    # Share their retry budget; never retry zero-width or overlapping clips.
+    later = duration
+    starts = sorted(w.start for w in kept)
+    ends = sorted(w.end for w in kept)
+    for start, end in reversed(loops):
+        if bisect_left(starts, end) > bisect_right(ends, start):
+            continue
+        if 0 < end - start <= 9 and tail_start <= start - 0.75 and end + 0.75 <= later:
+            clips.append((start - 0.75, end + 0.75))
+            later = start - 0.75
+    clips.sort(reverse=True)
+    del clips[_MAX_SPEECH_REPLAYS:]
+    metadata["rapid_word_loops_removed"] = len(loops)
+    return kept
 
 
 def _speech_clip(ffmpeg: str, path: Path, start: float, duration: float):
@@ -1167,7 +1216,7 @@ class LocalTranscriber:
                            getattr(info, "language", "en"), getattr(info, "language_probability", None),
                            self.backend_description, self.device, self.compute_type, started, time.time())
 
-    def _recover_empty_turns(
+    def _recover_speech(
         self, clips: Sequence[tuple[float, float]], path: Path, file_offset: float,
         samples: Any, metadata: dict[str, object],
         progress: Callable[[str], None] | None, load: Callable[[], LocalTranscriber] | None,
@@ -1178,7 +1227,7 @@ class LocalTranscriber:
         metadata["gap_recovery"] = stats
         recovered = []
         if progress:
-            progress(f"Checking {len(clips)} empty speaker turns for missed speech.")
+            progress(f"Checking {len(clips)} clips for missed or looping speech.")
         try:
             ffmpeg = find_ffmpeg() if samples is None else None
             if samples is None and not ffmpeg:
@@ -1207,7 +1256,9 @@ class LocalTranscriber:
                 # Padding supplies context only. Don't import neighboring calls.
                 inside = [(start + a, min(end, start + b), text) for a, b, text in words
                           if 0.75 <= (a + b) / 2 < end - start - 0.75]
-                if len(inside) < 2 or _is_localized_repetition_collapse("".join(w[2] for w in inside)):
+                text = "".join(w[2] for w in inside)
+                if (len(inside) < 2 or _is_localized_repetition_collapse(text)
+                        or _rapid_word_loop(text, inside[-1][1] - inside[0][0])):
                     continue
                 recovered.extend(inside)
                 stats["recovered"] += 1
@@ -1253,7 +1304,7 @@ class LocalTranscriber:
     def finish_staged(self, audio: Path, prepared: PreparedSpeakers,
                       progress: Callable[[str], None] | None = None, *,
                       load: Callable[[], LocalTranscriber] | None = None) -> Path | None:
-        """Merge verified results, lazily loading ASR only for empty turns."""
+        """Merge verified results, lazily loading ASR only for bounded replays."""
         if (not words_path(audio).is_file() or self.asr_engine != "faster-whisper"
                 or not self.diarize or self.diarization_engine != COMMUNITY_DIARIZATION_ENGINE
                 or (self.min_speakers, self.max_speakers) != (2, 8)):
@@ -1409,10 +1460,10 @@ class LocalTranscriber:
                         and normalize_whisper_model_name(self.model_name) == "turbo"):
                     # Speaker and word times are relative to the inference tail.
                     # A staged NAS merge reads the original file, not a cut tail.
-                    clips = _empty_speaker_clips(
-                        turns, speech, prefix.through - prefix.offset if prefix else 0.0,
-                    )
-                    recovered = self._recover_empty_turns(
+                    tail_start = prefix.through - prefix.offset if prefix else 0.0
+                    clips = _empty_speaker_clips(turns, speech, tail_start)
+                    words = _isolate_word_loops(words, speech.duration or 0, tail_start, clips, asr_metadata)
+                    recovered = self._recover_speech(
                         clips, inference_path,
                         prefix.offset if prefix and inference_path == audio_path else 0.0,
                         samples, asr_metadata, progress, load_for_gaps,

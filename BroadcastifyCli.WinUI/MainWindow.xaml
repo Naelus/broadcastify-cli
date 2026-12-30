@@ -849,7 +849,7 @@
                                                 </Grid>
                                                 <TextBlock Text="The current month ends at today. Entire-feed scope uses the earliest-to-latest locally retained span and keeps internal gaps visible. Coverage checks use only local files and records; no archive request is made."
                                                            TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                                <TextBlock Text="Answers use the configured analysis provider (local Gemma 4 12B Q4 by default), retrieved transcript passages, and saved incident records."
+                                                <TextBlock Text="Report counts use local records only. Other answers use the configured analysis provider. Times are archive times; the feed may delay or omit traffic."
                                                            TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                             </StackPanel>
                                             <InfoBar x:Name="QuestionCoverageInfoBar" IsOpen="True" IsClosable="False" Severity="Informational"
@@ -863,6 +863,7 @@
                                                     <Button Content="Most important this week" Click="AskImportantExample_Click" />
                                                 </StackPanel>
                                                 <StackPanel x:Name="QuestionStarterSecondary" Orientation="Horizontal" Spacing="8">
+                                                    <Button Content="Report counts" Click="AskCountsExample_Click" />
                                                     <Button Content="Summarize this month" Click="AskMonthExample_Click" />
                                                     <Button Content="Find whole-feed hot spots" Click="AskFeedHotspotsExample_Click" />
                                                 </StackPanel>

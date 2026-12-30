@@ -7794,6 +7794,12 @@ public sealed partial class MainWindow : Window
         ArchiveChatScroll.ChangeView(null, 0, null, true);
     }
 
+    private void AskCountsExample_Click(object sender, RoutedEventArgs e)
+    {
+        QuestionBox.Text = "Show report counts by category.";
+        QuestionBox.Focus(FocusState.Programmatic);
+    }
+
     private void AskShotsExample_Click(object sender, RoutedEventArgs e)
     {
         QuestionBox.Text = "How many distinct reports of shots fired or gunfire were there in this period, and what evidence supports each one?";

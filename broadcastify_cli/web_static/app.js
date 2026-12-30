@@ -2783,6 +2783,10 @@ function useEntireDownloadedFeed() {
 byId("useAskEntireFeedButton").addEventListener("click", () => {
   useEntireDownloadedFeed();
 });
+byId("askReportCountsButton").addEventListener("click", () => {
+  byId("askQuestion").value = "Show report counts by category.";
+  byId("askQuestion").focus();
+});
 byId("askFeedHotspotsButton").addEventListener("click", () => {
   if (!useEntireDownloadedFeed()) return;
   byId("askQuestion").value = "Across the entire downloaded feed, where and when do supported incident records cluster? Rank repeated extracted locations, categories, weekdays, and six-hour time windows using exact aggregate counts and citations. Include exact archive dates and times for representative events. Treat missing or unprocessed dates as coverage limits, and do not claim population-normalized crime rates or trends.";

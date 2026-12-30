@@ -1,5 +1,54 @@
 # Incident extraction: Gemma 4 vs Qwen4
 
+## 0.4.118 decision: retain Gemma; use local counts for totals
+
+The faster alternatives found more mentions but also linked unrelated
+activity. A small comparison on an RTX 3090 used the same seven short
+excerpts, 224 transcript segments, app schema, validation, critical-phrase
+fallback and deduplication. Models ran locally, one at a time. No live
+requests, archive writes or model changes were needed.
+
+| Runtime and model | Extraction s | GPU Wh | Reports | Single-activity anchors / 30 | Cross-anchor reports |
+|---|---:|---:|---:|---:|---:|
+| llama.cpp Vulkan, Gemma 4 12B | 51.92 | 4.87 | 14 | 13 | 0 |
+| Strata, Qwen4 35B A3B | 22.84 | 2.15 | 19 | 17 | 2 |
+| Strata, Qwen4 SC117 | 18.46 | 1.75 | 21 | 18 | 2 |
+| Strata, Qwen4 Unbound | 23.61 | 2.25 | 26 | 22 | 2 |
+| Strata, NemoChonk Nano Compact | 31.93 | 2.46 | 10 | 9 | 1 |
+
+An anchor is a marked line or group of lines for one activity. Count it
+once if a report cites it without also citing another marked activity.
+Cross-anchor citations flag possible conflation, not necessarily errors.
+This is **not** report accuracy: a single-anchor summary can still invent a
+detail. Audio spot checks and review of the text found unsupported identity
+inferences even with the incumbent. New reports check explicit name claims
+against their cited context.
+
+On a separate scripted set the three Qwen variants returned 12/12 calls,
+the other two models 11/12; all left two chatter controls empty. In a
+month-range Ask check, Gemma, stock Qwen and Nano all supplied the correct
+total and dated examples. All three also had answers withheld by the citation
+gate. The servers fit different numbers of examples, so these are not matched
+Ask timings. Use **Report counts** to compare all extracted categories directly.
+
+These are single passes, not a new full-day evaluation. Timings exclude model
+startup and speech processing. GPU readings include other board activity, not
+wall power. Strata 0.2.45 ran with reasoning disabled and a reserved memory
+margin; its lower-bit Qwen build is not the CUDA configuration below. Nano
+left roughly 6 GiB of available system memory in the extraction run. The
+earlier larger, strictly graded comparison remains relevant to saved reports.
+
+### Short decoder loops
+
+A staged merge of 16 selected loop clips and nine silent controls used
+original timed words and isolated audio copies. Turbo with speech detection
+removed all 16 loops, returned words on 13 clips, recovered 21 of 32
+listening cues and emitted no words on the silent controls. Reopening reused
+the output. A cue hit is not an accurate word count or independent validation
+of a report. This targets new speech only, not a history rewrite.
+
+## Earlier full-window comparison
+
 **Decision for 0.4.114: keep Gemma 4 12B as the reporting default.** Qwen4
 found more of the activity in the recordings, particularly in busy windows,
 but it also merged unrelated calls and introduced more unsupported details.

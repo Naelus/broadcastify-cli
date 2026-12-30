@@ -1810,6 +1810,24 @@ class AnalysisStore:
             values.append(value)
         return values
 
+    def report_counts(
+        self, feed_id: str, analyzed_dates: Sequence[str], prompt_version: str,
+    ) -> dict[str, int]:
+        """Count only selected published days without loading transcripts or report bodies."""
+        if not analyzed_dates:
+            return {}
+        rows = self.connection.execute(
+            f"""
+            SELECT i.event_type, COUNT(*) AS reports
+            FROM feed_days d JOIN incidents i ON i.day_id = d.id
+            WHERE d.feed_id = ? AND i.prompt_version = ?
+                AND d.archive_date IN ({",".join("?" for _ in analyzed_dates)})
+            GROUP BY i.event_type ORDER BY reports DESC, i.event_type
+            """,
+            (feed_id, prompt_version, *analyzed_dates),
+        )
+        return {row["event_type"]: row["reports"] for row in rows}
+
     def get_incidents(
         self,
         feed_id: str,

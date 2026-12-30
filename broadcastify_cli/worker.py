@@ -42,6 +42,7 @@ from .analysis import (
     PROMPT_VERSION,
     IncidentAnalyzer,
     RangeQuestionAnswerer,
+    local_report_counts,
     SemanticIndexer,
     WeeklySummaryAnalyzer,
     discover_day_paths,
@@ -2055,6 +2056,10 @@ def ask_archive() -> int:
             purpose="Archive question answering",
             archive_dates=coverage["question_ready_dates"],
         )
+        counts = local_report_counts(store, feed_id, start_date, end_date, question, coverage)
+        if counts is not None:
+            emit({"type": "answer", "message": "Counted local reports.", "result": counts})
+            return 0
         indexer = SemanticIndexer(store, model=DEFAULT_EMBEDDING_MODEL)
         indexer.index_missing(feed_id=feed_id, start_date=start_date, end_date=end_date,
             archive_dates=coverage["question_ready_dates"])
