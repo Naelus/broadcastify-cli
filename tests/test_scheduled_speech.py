@@ -115,7 +115,8 @@ def test_staged_tail_replays_empty_turn_once_at_the_original_time(tmp_path: Path
     sha = stable_file_sha256(audio)
     job = dict(audio=sha, offset=255, duration=345)
     # Fast decoder loops are not reports. A slower repeated radio call is real evidence.
-    tail = ([(80, 81, " last")] + [(90, 91, " fire")] * 16
+    loop = [(90, 91, " " + word) for word in "I can take the next radio call from here".split()]
+    tail = ([(80, 81, " last")] + loop * 4
             + [(100, 102, " crash")] * 20 + [(110 + i, 111 + i, " check") for i in range(12)])
     model._asr = SimpleNamespace(transcribe=lambda *a, **k: decoded(tail, 345))
     assert fresh().stage_words(audio, job, lambda: model)

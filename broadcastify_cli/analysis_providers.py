@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
-from urllib.parse import urlparse
 
 import requests
 
@@ -24,6 +23,7 @@ from .analysis_clients import (
     OpenAICompatibleClient,
     OpenAIResponsesClient,
     codex_login_status,
+    is_loopback_endpoint,
 )
 
 
@@ -55,11 +55,6 @@ def _provider_name(value: object) -> str:
         raise AnalysisProviderError(
             f"Unknown analysis provider {value!r}; choose {', '.join(PROVIDER_CHOICES)}."
         ) from exc
-
-
-def _loopback_endpoint(value: str) -> bool:
-    hostname = (urlparse(value).hostname or "").lower()
-    return hostname in {"localhost", "127.0.0.1", "::1"}
 
 
 @dataclass(frozen=True)
@@ -137,7 +132,7 @@ class AnalysisProviderConfig:
     def is_external(self) -> bool:
         if self.provider in {"openai-responses", "codex-cli"}:
             return True
-        return self.provider == "openai-compatible" and not _loopback_endpoint(
+        return self.provider == "openai-compatible" and not is_loopback_endpoint(
             self.endpoint
         )
 

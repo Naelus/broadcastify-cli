@@ -35,13 +35,18 @@ budget, carries a small segment overlap across artificial boundaries, and is
 checkpointed independently. A failed model request therefore resumes from the
 first incomplete chunk without repeating acquisition, ASR, or diarization.
 
-With local Qwen4-35B-A3B, a dense transcript can fit the input context
-but generate more incident JSON than the output budget allows. Windows
-with more than 256 segments therefore start with the same deterministic
-halves used for truncation recovery. All segments keep their original
-IDs. The parent checkpoint is saved only after both halves succeed.
-Ordinary truncation recovery still applies to the smaller windows.
-This does not change the default model, daily briefs or Ask.
+A dense transcript can fit the input context but generate more incident JSON
+than the output budget allows. The default local Gemma model starts with
+quarters above 384 segments; local Qwen4-35B-A3B and NemoChonk Nano 95B A7B
+start with halves above 256. These use the same midpoint boundaries as
+truncation recovery. Each segment keeps its original ID. The parent checkpoint
+is saved only after all parts succeed.
+
+Loopback OpenAI-compatible incident extraction uses a 4,096-token budget
+by default. A truncated local answer, even valid JSON, is not saved. A local
+structured-output HTTP 502 that explicitly reports the length limit triggers
+subdivision too, instead of retrying the same oversized request. Other gateway
+errors keep normal retry behavior. External providers do not get extra calls.
 
 The local model selector also recognizes numbered GGUF files such as
 `-00001-of-00003.gguf` in the Hugging Face cache. All parts must be
@@ -56,7 +61,7 @@ The model never becomes the evidence store.
 
 Schema-valid JSON is necessary but insufficient. A retained incident must:
 
-- cite exact transcript segment IDs;
+- cite 1–12 distinct transcript segment IDs per report;
 - keep evidence within a bounded time gap;
 - share meaningful claim concepts with those citations;
 - support critical claims such as shots, weapons, assault, fire, pursuit,
@@ -70,6 +75,11 @@ critical-phrase pass can recover an explicitly spoken high-salience event that
 the model omitted, but it must cite the exact matching segment.
 New reports also check explicit model-generated name attributions against
 person context in the cited words. A place or fragment alone is not enough.
+An unsupported robbery or traffic-stop headline can be removed while
+retaining the supported description. Unsupported assertions of those actions
+in the description are grounds to reject the report. A collision described
+as “injuries unknown” must not become “with injuries” or “with no injuries”
+solely on the basis of that phrase.
 This is a limited text check, not identity verification or a redaction of the
 original transcript.
 
@@ -78,7 +88,10 @@ original transcript.
 Daily and weekly briefs are derived only from current versioned incidents.
 Grounding checks reject unknown incident IDs, impossible counts, unsupported
 outcomes, and invented category rankings. Deterministic fallbacks remain
-available when the model fails those checks.
+available when the model fails those checks. New briefs include high-priority
+examples dated from the stored recording timeline, or a labeled archive offset
+when the clock mapping is unavailable. These are times of recorded mentions,
+not event start times. Existing saved briefs are not rewritten on upgrade.
 
 Range questions combine structured incidents with retrieved transcript evidence
 and require E/I citations. Chat, transcript search, and Review use the committed

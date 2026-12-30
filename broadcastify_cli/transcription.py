@@ -248,7 +248,8 @@ def _rapid_word_loop(text: str, seconds: float) -> bool:
     n = len(tokens)
     if n < max(12, 8 * seconds):
         return False
-    return any(tokens[size:] == tokens[:-size] for size in range(1, min(8, n // 4) + 1))
+    # The decoder can repeat an entire sentence, not just a short phrase.
+    return any(tokens[size:] == tokens[:-size] for size in range(1, min(24, n // 4) + 1))
 
 
 def transcript_quality_report(texts: Sequence[str]) -> dict[str, object]:

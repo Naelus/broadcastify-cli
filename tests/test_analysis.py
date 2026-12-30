@@ -9,6 +9,7 @@ import pytest
 import requests
 
 from broadcastify_cli.analysis import (
+    DEFAULT_LLM_MODEL,
     IncidentAnalyzer,
     LlamaCppClient,
     LlamaServerError,
@@ -28,6 +29,7 @@ from broadcastify_cli.analysis import (
     redact_public_text,
     resolve_local_llama_model,
 )
+from broadcastify_cli.analysis_clients import OpenAICompatibleClient
 from broadcastify_cli.storage import AnalysisStore
 
 
@@ -564,7 +566,9 @@ def test_daily_summary_schema_avoids_large_llama_grammar_repeat() -> None:
 
     schema = captured["schema"]
     assert "maxLength" not in schema["properties"]["summary"]
-    assert len(summary.split()) == 250
+    assert len(summary.split()) <= 250
+    assert "2026-07-16 at archive offset 00:00:10" in summary
+    assert "Reported shots fired" in summary
 
 
 def test_daily_summary_retries_unknown_ids_and_unsupported_counts() -> None:
@@ -612,6 +616,7 @@ def test_daily_summary_retries_unknown_ids_and_unsupported_counts() -> None:
 
     assert calls == 2
     assert summary.startswith("I1")
+    assert "2026-07-16 at archive offset 00:00:10" in summary
     assert "I2" not in summary
     assert any("unsupported daily activity" in value for value in progress)
 
@@ -1119,6 +1124,47 @@ def test_incident_validation_rejects_unsupported_claim_and_scattered_quotes() ->
     assert unsupported is None
     assert scattered is None
 
+    # A JSON-only provider cited an entire stretch of radio traffic for
+    # one report. The unrelated lines were close enough to pass the gap check.
+    busy = {
+        i: dict(segments[1], segment_index=i, start_seconds=i * 6, end_seconds=i * 6 + 5,
+                text=segments[1]["text"] if i == 0 else "Copy, standing by.")
+        for i in range(40)
+    }
+    report = {"event_type": "shots_fired", "title": "Reported shots fired",
+              "summary": "Reported shots fired at Main Street.", "evidence_segment_ids": list(busy)}
+    assert IncidentAnalyzer._validate_incident(report, set(busy), busy) is None
+    report["evidence_segment_ids"] = [0]
+    assert IncidentAnalyzer._validate_incident(report, set(busy), busy) is not None
+
+
+def test_dispatch_details_do_not_establish_a_robbery_stop_or_injuries() -> None:
+    def report(category, title, description, quote):
+        return IncidentAnalyzer._validate_incident(
+            {"event_type": category, "title": title, "summary": description,
+             "evidence_segment_ids": [1]},
+            {1}, {1: {"segment_index": 1, "start_seconds": 1, "end_seconds": 7,
+                     "speaker": None, "text": quote}},
+        )
+
+    damage = "Someone is striking a vending machine with a brick."
+    kept = report("robbery", "Vending machine robbery", damage, damage)
+    assert kept and kept["event_type"] != "robbery" and "robbery" not in kept["title"].lower()
+    assert "brick" in kept["summary"]
+
+    quote = "Green pickup on the west ramp."
+    assert report("traffic_stop", "Traffic stop", "Traffic stop of a green pickup.", quote) is None
+    actual = report("traffic_stop", "Traffic stop", "Traffic stop of a green pickup.",
+                    "Traffic stop. " + quote)
+    assert actual and actual["event_type"] == "traffic_stop"
+
+    quote = "Single car rollover, injuries unknown."
+    crash = report("traffic_collision", "Single car rollover", "Single car rollover with injuries.", quote)
+    assert crash and "injury status unknown" in crash["summary"]
+    updated = report("traffic_collision", "Single car rollover", "Single car rollover with injuries.",
+                     quote + " Update: driver has injuries.")
+    assert updated and "with injuries" in updated["summary"]
+
 
 def test_incident_normalization_marks_radio_report_and_caps_coarse_asr_confidence() -> None:
     incident = IncidentAnalyzer._validate_incident(  # noqa: SLF001
@@ -1517,7 +1563,9 @@ def test_incident_analysis_resumes_after_the_last_completed_model_window(
 
 @pytest.mark.parametrize("model, lines", [
     ("length-limited-test-model", 4),
+    ("local-structured-limit", 4),
     ("ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M", 492),
+    (DEFAULT_LLM_MODEL, 400),
 ])
 def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_parent(
     tmp_path: Path, monkeypatch, model: str, lines: int,
@@ -1543,11 +1591,17 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
     )
 
     prompts = []
-    def post(_url, *, json, timeout):
+    def post(_url, *, json, timeout, headers=None):
         prompt = json["messages"][1]["content"]
         prompts.append(prompt)
         # A truncated answer must not be saved, even if it parses as JSON.
-        truncated = prompt.count("Routine retained radio segment") > lines // 2
+        capacity = 100 if model == DEFAULT_LLM_MODEL else lines // 2
+        truncated = prompt.count("Routine retained radio segment") > capacity
+        if truncated and model == "local-structured-limit":
+            return FakeResponse(502, {"error": {
+                "code": "structured_output_failed",
+                "message": "structured output was incomplete (finish_reason=length)",
+            }})
         return FakeResponse(200, {"choices": [{
             "finish_reason": "length" if truncated else "stop",
             "message": {"content": '{"incidents": []}'},
@@ -1555,7 +1609,10 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
 
     monkeypatch.setattr("broadcastify_cli.analysis.requests.post", post)
     messages: list[str] = []
-    client = LlamaCppClient(model=model)
+    client = (
+        OpenAICompatibleClient(base_url="http://127.0.0.1:1234/v1", model=model)
+        if model == "local-structured-limit" else LlamaCppClient(model=model)
+    )
     with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
         store.import_transcript("90001", archive_date, transcript)
         analyzer = IncidentAnalyzer(store, client, progress=messages.append)
@@ -1569,9 +1626,7 @@ def test_incident_analysis_subdivides_length_limited_window_and_checkpoints_pare
         assert len(prompts) == 3  # one parent, two children and no replay
         assert any("subdividing" in message for message in messages)
         prompts = prompts[1:]
-    else:
-        # No wasted 4,096-token attempt on the dense parent.
-        assert len(prompts) == 2
+    # Including any wasted parent attempt would count its lines twice.
     for index in range(lines):
         assert sum(f"Routine retained radio segment {index}." in p for p in prompts) == 1
     assert checkpoint_count == 1

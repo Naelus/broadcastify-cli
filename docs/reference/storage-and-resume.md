@@ -278,8 +278,8 @@ Live model tensors and retained speaker results remain valid.
   At least half the turn must register as speech. At least two timed words
   must land inside it. Padding provides context, not additional evidence.
   This also applies when merging staged words with returned NAS labels.
-  For the same profile, short exact decoder loops (at least 12 tokens,
-  four cycles and eight tokens per second) are excluded from new timed
+  For the same profile, exact decoder loops (cycle length up to 24 tokens,
+  at least 12 tokens total, four cycles and eight tokens per second) are excluded from new timed
   speech. A loop lasting up to nine seconds can use the same replay budget
   if it has room for padding and no overlapping good words. Silent, repeated
   or failed retries do not restore the loop. The recording stays intact.

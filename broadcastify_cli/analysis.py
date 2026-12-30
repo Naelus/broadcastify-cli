@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .analysis_clients import AnalysisClient
+from .analysis_clients import AnalysisClient, IncidentOutputLimit, OpenAICompatibleClient
 from .storage import AnalysisStore
 
 
@@ -133,6 +133,11 @@ _INCIDENT_SUPPORT_STOP_WORDS = {
     "woman",
 }
 _MAX_INCIDENT_EVIDENCE_GAP_SECONDS = 600.0
+_MAX_INCIDENT_CITATIONS = 12
+_UNKNOWN_INJURIES = re.compile(
+    r"\b(?:injur(?:ies|y status)\s+(?:are |is )?(?:unknown|not known|unclear)"
+    r"|(?:unknown|unclear) injur(?:ies|y status))\b", re.I,
+)
 _CRITICAL_ANCHOR_CLUSTER_SECONDS = 180.0
 _CRITICAL_ANCHOR_NEGATION = re.compile(
     r"\b(?:false|no|not|never|nothing|unfounded|without|"
@@ -965,6 +970,19 @@ def format_archive_time(
     return prefix + f"archive offset {format_offset(seconds)} (clock time unavailable)"
 
 
+def _timed_examples(incidents: Sequence[dict[str, Any]], limit: int) -> str:
+    """Render dates from the saved timeline, never from model-generated prose."""
+    examples = []
+    timelines: _Timelines = {}
+    for item in incidents[:limit]:
+        when = format_archive_time(item, float(item["start_seconds"]), timelines)
+        title = item["title"]
+        if len(title.split()) > 16:
+            title = item["event_type"].replace("_", " ")
+        examples.append(f"{when}: {title}")
+    return "; ".join(examples)
+
+
 def find_llama_server() -> str | None:
     configured = os.getenv("LLAMA_SERVER_PATH")
     if configured and Path(configured).is_file():
@@ -1565,6 +1583,8 @@ class LlamaCppClient:
             if recoverable and self._generation_seconds > 0:
                 self._record_generation(value)
             choice = value["choices"][0]
+            if incidents and choice.get("finish_reason") == "length":
+                raise IncidentOutputLimit("Local incident output reached its token limit.")
             if recoverable and choice.get("finish_reason") == "length":
                 raise LlamaServerError("Local model returned invalid JSON (finish_reason=length)")
             content = choice["message"]["content"]
@@ -1755,6 +1775,7 @@ INCIDENT_SCHEMA: dict[str, Any] = {
                         "type": "array",
                         "items": {"type": "integer"},
                         "minItems": 1,
+                        "maxItems": _MAX_INCIDENT_CITATIONS,
                     },
                     "attributes": {"type": "object"},
                 },
@@ -1823,23 +1844,29 @@ class IncidentAnalyzer:
         split_depth: int = 0,
         prefer_split: bool = False,
     ) -> list[dict[str, Any]]:
-        # A dense 492-line Qwen4 window exhausted the 4,096-token budget;
-        # both 246-line halves finished. Use those same recovery boundaries
-        # up front, keeping the original prompt and parent checkpoint.
-        dense_qwen = (
-            len(window.segments) > 256
-            and isinstance(self.client, LlamaCppClient)
-            and re.search(r"\bqwen4-35b-a3b\b", self.client.model, re.I) is not None
+        # Use the same boundaries as length recovery, without first spending
+        # thousands of tokens on an unpublishable parent. Keep one checkpoint.
+        local = isinstance(self.client, LlamaCppClient) or (
+            isinstance(self.client, OpenAICompatibleClient) and self.client.is_local
         )
-        if (prefer_split or dense_qwen) and len(window.segments) >= 2:
+        count = len(window.segments)
+        dense_pair = local and count > 256 and re.search(
+            r"\b(?:qwen4-35b-a3b|nemochonk-nano-95b-a7b)\b", self.client.model, re.I
+        )
+        dense_gemma = local and count > 384 and self.client.model == DEFAULT_LLM_MODEL
+        if count >= 2 and (prefer_split or dense_pair or dense_gemma):
             self.progress(
                 "Resuming the first unfinished analysis window as two "
                 "deterministic retained-evidence windows."
-                if prefer_split else
-                "Splitting dense Qwen4 evidence before generation to avoid output truncation."
+                if prefer_split and not dense_gemma else
+                "Splitting dense evidence before generation to avoid output truncation."
             )
             extracted: list[dict[str, Any]] = []
-            for child in self._subdivide_window(window):
+            children: tuple[TranscriptWindow, ...] = self._subdivide_window(window)
+            if dense_gemma:
+                # Even a 197-line half exhausted the output limit on a busy recording.
+                children = tuple(part for half in children for part in self._subdivide_window(half))
+            for child in children:
                 extracted.extend(
                     self._extract_window_incidents(
                         feed_id,
@@ -1865,13 +1892,9 @@ class IncidentAnalyzer:
                 schema_name="police_radio_incidents",
                 schema=INCIDENT_SCHEMA,
             )
-        except LlamaServerError as exc:
+        except IncidentOutputLimit:
             segments = window.segments
-            if (
-                "finish_reason=length" not in str(exc)
-                or len(segments) < 2
-                or split_depth >= 8
-            ):
+            if len(segments) < 2 or split_depth >= 8:
                 raise
             self.progress(
                 "Structured incident output reached its safe token limit; "
@@ -2260,7 +2283,9 @@ class IncidentAnalyzer:
             if segment_id in window_ids and segment_id in segment_by_index:
                 evidence_ids.append(segment_id)
         evidence_ids = sorted(set(evidence_ids))
-        if not evidence_ids:
+        # Some compatible providers fall back to JSON without enforcing the
+        # schema. Never turn an entire run of unrelated lines into one citation.
+        if not evidence_ids or len(evidence_ids) > _MAX_INCIDENT_CITATIONS:
             return None
         evidence_segments = [segment_by_index[value] for value in evidence_ids]
         evidence_segments.sort(key=lambda segment: float(segment["start_seconds"]))
@@ -2311,6 +2336,34 @@ class IncidentAnalyzer:
             location = None
         title = _without_unanchored_names(title, evidence_text) or "Reported activity"
         summary = _without_unanchored_names(summary, evidence_text) or title
+        if _UNKNOWN_INJURIES.search(evidence_text) and not re.search(
+            r"\b(?:injur\w*|hurt)\b", _UNKNOWN_INJURIES.sub("", evidence_text), re.I
+        ):
+            # Keep the collision without upgrading "injuries unknown" to
+            # "with injuries" (or turning missing information into "none").
+            def preserve_unknown(value: str) -> str:
+                if _UNKNOWN_INJURIES.search(value):
+                    return value
+                return re.sub(r"\bwith (?:no )?injuries\b", "with injury status unknown", value, flags=re.I)
+
+            title, summary = preserve_unknown(title), preserve_unknown(summary)
+        # An object or a vehicle description can ground the rest of a sentence
+        # without supporting a robbery or a police stop. Keep a useful account
+        # if only the heading or category overreaches.
+        for category, claim, support in (
+            ("robbery", r"\b(?:robber(?:y|ies)|robb(?:ed|ing))\b",
+             r"\b(?:robber(?:y|ies)|robb(?:ed|ing)|mugg(?:ed|ing)|hold-?up)\b"),
+            ("traffic_stop", r"\b(?:traffic|vehicle) stops?\b",
+             r"\b(?:stop(?:s|ped|ping)?|pull(?:ed|ing)? (?:\w+ )?over)\b"),
+        ):
+            if re.search(support, evidence_text, re.I):
+                continue
+            if re.search(claim, summary, re.I):
+                return None
+            if re.search(claim, title, re.I):
+                title = "Reported activity"
+            if raw_event_type == category:
+                raw_event_type = "other"
         attributes = {
             key: value for key, value in attributes.items()
             if isinstance(value, (int, float, str)) and not isinstance(value, bool)
@@ -2481,10 +2534,11 @@ class IncidentAnalyzer:
         if not incidents:
             return "No clearly supported eventful incidents were extracted from this day's transcript."
         incident_lines = []
+        timelines: _Timelines = {}
         for incident in incidents:
             incident_lines.append(
                 f"I{incident['id']} "
-                f"[{format_archive_time(incident, float(incident['start_seconds']))}] "
+                f"[{format_archive_time(incident, float(incident['start_seconds']), timelines)}] "
                 f"priority {incident['priority']} confidence {incident['confidence']:.2f} "
                 f"{incident['event_type']}: {incident['title']} — {incident['summary']} "
                 f"Location: {incident.get('location') or 'not stated'}"
@@ -2507,7 +2561,8 @@ class IncidentAnalyzer:
             "event was confirmed, determined, identified, resolved, or cleared unless the supplied incident "
             "uses that exact outcome language for the same fact. Preserve person names already present in "
             "the supplied incidents, but never infer an identity. Omit phone numbers, dates of birth, "
-            "driver's-license numbers, and license plates. The summary must be non-empty and under 250 words. "
+            "driver's-license numbers, and license plates. Use at most 150 words. The app adds dated "
+            "examples from the recording timeline separately. Do not guess a clock time. "
             "Output JSON only."
         )
         user = (
@@ -2572,10 +2627,11 @@ class IncidentAnalyzer:
                 summary = redact_public_text(
                     _clean_model_public_claim(summary)
                 )[0]
-                words = summary.split()
-                if len(words) > 250:
-                    summary = " ".join(words[:250])
-                return summary
+                notable = sorted(incidents, key=lambda v: (-int(v["priority"]), float(v["start_seconds"])))
+                brief = summary + "\n\nReported examples (archive time): " + _timed_examples(notable, 3)
+                if not summary or len(brief.split()) > 250:
+                    return self._fallback_summary(incidents)
+                return brief
             user += "\n\nThe previous response was empty. Return a non-empty activity brief."
         self.progress(
             "The local model returned an empty or unsupported brief twice; "
@@ -2678,11 +2734,7 @@ class IncidentAnalyzer:
             incidents,
             key=lambda value: (-int(value["priority"]), float(value["start_seconds"])),
         )[:5]
-        notable_text = "; ".join(
-            f"{value['event_type'].replace('_', ' ')} at "
-            f"{format_archive_time(value, float(value['start_seconds']))}: {value['title']}"
-            for value in notable
-        )
+        notable_text = _timed_examples(notable, 5)
         counts: dict[str, int] = {}
         for value in incidents:
             event_type = str(value["event_type"]).replace("_", " ")
@@ -2916,7 +2968,8 @@ class WeeklySummaryAnalyzer:
             "present in the supplied incidents, but never infer an identity. Omit phone numbers, dates of "
             "birth, driver's-license numbers, and license plates. "
             "Do not include I-numbers or invent category rankings; incident IDs are displayed separately, "
-            "and category patterns must follow the exact supplied counts. Keep the summary under 250 words. "
+            "and category patterns must follow the exact supplied counts. Use at most 150 words. The app "
+            "adds dated examples from the recording timeline separately. Do not guess a clock time. "
             "Use plain-text section labels and paragraphs without Markdown symbols. Return only the brief text."
         )
         user = (
@@ -2943,14 +2996,15 @@ class WeeklySummaryAnalyzer:
                 "The local model returned an empty weekly brief; retrying with a shorter explicit instruction."
             )
             user += (
-                "\n\nThe previous summary was empty. Return a non-empty 150-250 word brief "
+                "\n\nThe previous summary was empty. Return a non-empty 100-150 word brief "
                 "with Coverage, Serious Reported Events, Patterns, Day-by-Day, and Limitations sections."
             )
         # A weekly answer is free text. Apply the same evidence checks as a
         # daily brief before saving it. Don't truncate an event mid-sentence
         # or spend another full generation to correct an overlong answer.
         summary = self._plain_text(summary)
-        if not summary or len(summary.split()) > 250 or IncidentAnalyzer._daily_summary_grounding_issues(
+        examples = "\n\nReported examples (archive time): " + _timed_examples(notable, 3) if notable else ""
+        if not summary or len((summary + examples).split()) > 250 or IncidentAnalyzer._daily_summary_grounding_issues(
             summary, incident_ids, len(incidents),
             [f"{item['title']} {item['summary']} {item.get('location') or ''}" for item in incidents],
         ):
@@ -2960,6 +3014,8 @@ class WeeklySummaryAnalyzer:
             summary = self._fallback_summary(
                 len(days), missing_dates, len(incidents), serious_count, notable, category_counts
             )
+        else:
+            summary += examples
         notable_ids = [
             int(value["id"]) for value in notable[:10] if int(value["id"]) in incident_ids
         ]
@@ -3048,14 +3104,7 @@ class WeeklySummaryAnalyzer:
                 category_counts.items(), key=lambda item: (-item[1], item[0])
             )[:6]
         ) or "no supported event categories"
-        examples = []
-        for value in notable[:6]:
-            when = format_archive_time(value, float(value["start_seconds"]))
-            title = value["title"]
-            if len(title.split()) > 16:
-                title = value["event_type"].replace("_", " ")
-            examples.append(f"I{value['id']} on {when}: {title}")
-        events = "; ".join(examples) or "No supported notable incidents were saved"
+        events = _timed_examples(notable, 6) or "No supported notable incidents were saved"
         coverage = f"Includes {days_available} of 7 requested days"
         if missing_dates:
             coverage += f"; missing {', '.join(missing_dates)}"

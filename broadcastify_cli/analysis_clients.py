@@ -9,6 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 import requests
 
@@ -37,6 +38,14 @@ class AnalysisClient(Protocol):
 
 class AnalysisProviderError(RuntimeError):
     pass
+
+
+class IncidentOutputLimit(AnalysisProviderError):
+    """The unfinished incident window can be split without saving a partial answer."""
+
+
+def is_loopback_endpoint(value: str) -> bool:
+    return urlparse(value).hostname in {"localhost", "127.0.0.1", "::1"}
 
 
 def _clean_json_text(value: object) -> str:
@@ -80,6 +89,7 @@ class OpenAICompatibleClient:
         timeout: float = 600.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.is_local = is_loopback_endpoint(self.base_url)
         self.api_model = model
         self.model = cache_model or model
         self.api_key = api_key
@@ -101,6 +111,19 @@ class OpenAICompatibleClient:
                 headers=self._headers,
                 timeout=self.timeout,
             )
+            # Strata wraps a truncated structured completion in HTTP 502.
+            # Repeating it as a gateway outage spends the same budget three times.
+            if (response.status_code == 502 and self.is_local
+                    and payload.get("response_format", {}).get("json_schema", {}).get("name")
+                    == "police_radio_incidents"):
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                error = body.get("error") if isinstance(body, dict) else None
+                if (isinstance(error, dict) and error.get("code") == "structured_output_failed"
+                        and "finish_reason=length" in str(error.get("message"))):
+                    raise IncidentOutputLimit("Local incident output reached its token limit.")
             if response.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
                 break
             time.sleep(_retry_after_seconds(response, attempt))
@@ -137,8 +160,11 @@ class OpenAICompatibleClient:
         user: str,
         schema_name: str,
         schema: dict[str, Any],
-        max_tokens: int = 2_048,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
+        local_incidents = self.is_local and schema_name == "police_radio_incidents"
+        if max_tokens is None:
+            max_tokens = 4_096 if local_incidents else 2_048
         payload: dict[str, Any] = {
             "model": self.api_model,
             "messages": [
@@ -166,6 +192,8 @@ class OpenAICompatibleClient:
                 payload["response_format"] = {"type": "json_object"}
                 value = self._post(payload)
             text, finish_reason = self._choice_text(value)
+            if local_incidents and finish_reason == "length":
+                raise IncidentOutputLimit("Local incident output reached its token limit.")
             try:
                 return _parse_json_object(text, "OpenAI-compatible provider")
             except AnalysisProviderError:

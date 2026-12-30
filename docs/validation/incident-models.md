@@ -38,6 +38,55 @@ margin; its lower-bit Qwen build is not the CUDA configuration below. Nano
 left roughly 6 GiB of available system memory in the extraction run. The
 earlier larger, strictly graded comparison remains relevant to saved reports.
 
+### Follow-up: full-size windows and actual client recovery
+
+Ten more two-hour windows from distinct retained days covered 1,306
+segments (17–393 per window). These were selected for a range of sizes
+and activity, not to estimate a population error rate. Marked 47 activity
+anchors before looking at the new reports. One reviewer pooled and shuffled
+the output, hid model names and checked the visible claims against their
+cited lines. Personal details were masked, some text was shortened and
+unclear cases were kept separate. This screens for errors like turning a
+vehicle description into a police stop; it does **not** verify identities,
+locations, every word or incident truth. It is not the strict scoring below.
+
+| Model | Supported / unsupported / unclear | Anchors with a supported single-activity report | Seconds | GPU Wh |
+|---|---:|---:|---:|---:|
+| Gemma 4 12B | 35 / 4 / 2 | 21 | 339.49 | 33.09 |
+| Qwen4 stock | 55 / 19 / 9 | 27 | 84.39 | 7.99 |
+| Qwen4 SC117 | 54 / 17 / 20 | 24 | 87.88 | 8.36 |
+| Qwen4 Unbound | 49 / 27 / 22 | 24 | 96.32 | 9.19 |
+| NemoChonk Nano Compact | 34 / 8 / 10 | 23 | 192.16 | 15.78 |
+
+These are diagnostic extraction totals, **not** final release speedups.
+Six of 40 compatible-client cases originally failed with HTTP 502. A
+targeted replay confirmed the local server wrapped an output-length failure
+as a gateway error. The table combines the successful first attempts with
+the six completed replacement runs after adjusting local output limits and
+recovery. It excludes the failed runs and startup, includes retries inside
+completed runs, and precedes the additional stop and robbery checks. Even
+before considering dense windows, Gemma had 2 clear errors in 28 reports
+on the eight common first-pass windows, versus 8 in 56 for SC117.
+
+Qwen found more leads, but also introduced more unsupported claims.
+Prefer the lower error burden for saved reports. No blanket reanalysis:
+changing the language model cannot recover speech missing from the input.
+
+### Follow-up: citation scope and dated briefs
+
+Some model outputs cited almost an entire window for one activity. In a
+read-only check, all 243 reports with more than 50 citations already had
+that many in the model checkpoint, before deduplication. Of those, 233
+spanned at least 30 minutes. Shorter citations are not proof of accuracy:
+the new 12-line limit bounds the amount of unrelated traffic a model can
+attach to a new report. It is not a reason to discard older reports.
+
+On three daily briefs and one weekly brief, shortening the requested prose
+and attaching examples from the stored timeline cut total generation from
+32.00 s to 20.51 s (3.11 to 1.98 GPU Wh). All four results fit 250 words
+without fallback; all 12 example titles and times matched their saved
+reports. This checks recording times, not when an event actually began.
+
 ### What can stay on a storage node?
 
 A separate read-only trial ran the same hash-verified Gemma Q4_0 on an
@@ -69,9 +118,9 @@ overlong prose. This trial did not justify a new default.
 
 ### Short decoder loops
 
-A staged merge of 16 selected loop clips and nine silent controls used
+A staged merge of 19 selected loop clips and nine silent controls used
 original timed words and isolated audio copies. Turbo with speech detection
-removed all 16 loops, returned words on 13 clips, recovered 21 of 32
+removed all 19 loops, returned words on 16 clips, recovered 25 of 38
 listening cues and emitted no words on the silent controls. Reopening reused
 the output. A cue hit is not an accurate word count or independent validation
 of a report. This targets new speech only, not a history rewrite.
