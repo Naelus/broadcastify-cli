@@ -29,6 +29,12 @@ are shortened. A silent, ambiguous, unsupported or missing boundary retains
 the whole block, even at the cost of possible repetition. A gap does not
 insert synthetic silence. The next independent run uses its own clock.
 
+When a normalized recording grows, the combiner can reuse a verified prefix
+and encode only the changed tail. It reads each MP3's ID3 length independently
+because FFmpeg versions write different tags. If source hashes, the join, or
+the resulting audio packets cannot be verified, it rebuilds from the retained
+blocks. An upgrade alone does not trigger a rebuild.
+
 Refreshing a growing day writes and validates a sibling partial MP3, releases
 native playback handles, atomically replaces the destination, and only then
 updates the manifest. A persistent external file lock preserves the older
