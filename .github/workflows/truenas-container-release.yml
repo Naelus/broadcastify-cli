@@ -126,16 +126,44 @@ jobs:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
           SOURCE_COMMIT: ${{ needs.verify.outputs.commit }}
         run: |
-          # Version tags stay immutable across manual workflow reruns.
-          if docker manifest inspect "$RELEASE_IMAGE:$RELEASE_VERSION" >/dev/null 2>&1; then
-            docker pull "$RELEASE_IMAGE:$RELEASE_VERSION"
-            existing="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$RELEASE_IMAGE:$RELEASE_VERSION")"
-            test "$existing" = "$SOURCE_COMMIT"
-            echo "This source version is already published; preserving its image."
-            exit 0
+          set -euo pipefail
+          # A failed second push must not replace the first, already verified image.
+          digest() {
+            local result
+            if result=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" 2>&1); then
+              jq -er '.digest' <<<"$result"
+            elif [[ "$result" != *"$1: not found" ]]; then
+              echo "$result" >&2
+              return 1
+            fi
+          }
+          pin="$RELEASE_IMAGE:$RELEASE_TAG"
+          version="$RELEASE_IMAGE:$RELEASE_VERSION"
+          pinned=$(digest "$pin")
+          published=$(digest "$version")
+          if [[ -z "$pinned" && -z "$published" ]]; then
+            docker push "$pin"
+            pinned=$(digest "$pin")
           fi
-          docker push "$RELEASE_IMAGE:$RELEASE_TAG"
-          docker push "$RELEASE_IMAGE:$RELEASE_VERSION"
+          expected=${pinned:-$published}
+          [[ "$expected" =~ ^sha256:[a-f0-9]{64}$ ]]
+          source="$RELEASE_IMAGE@$expected"
+          docker buildx imagetools inspect --format '{{json .Image}}' "$source" |
+            jq -e --arg rev "$SOURCE_COMMIT" '.config.Labels["org.opencontainers.image.revision"] == $rev'
+          for tag in "$pin" "$version"; do
+            # A freshly pushed manifest can be visible before all its blobs are.
+            for delay in 0 5 15 30; do
+              sleep "$delay"
+              current=$(digest "$tag")
+              if [[ -n "$current" ]]; then
+                [[ "$current" == "$expected" ]] || { echo "Conflicting digest for $tag" >&2; exit 1; }
+                break
+              fi
+              docker buildx imagetools create --prefer-index=false --tag "$tag" "$source" && break
+            done
+            [[ "$(digest "$tag")" == "$expected" ]]
+            echo "Verified $tag at $expected"
+          done
 
       - name: Record immutable image reference
         run: |
