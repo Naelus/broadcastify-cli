@@ -39,6 +39,7 @@ internal sealed record DesktopSettings
     public bool NasSpeakerEnabled { get; init; }
     public bool OperationalAlerts { get; init; }
     public bool QuietAlertsAtNight { get; init; } = true;
+    public int RetentionEstimateDays { get; init; } = 30;
     public bool LanShareEnabled { get; init; } = true;
     public int LanSharePort { get; init; } = 8766;
     public string LastAreaProfileName { get; init; } = "";

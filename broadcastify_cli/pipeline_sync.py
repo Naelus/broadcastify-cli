@@ -112,6 +112,12 @@ class PipelineSyncStore:
     def close(self) -> None:
         self.connection.close()
 
+    def latest_publication(self, feed: str, day: date) -> int:
+        row = self.connection.execute(
+            "SELECT MAX(sequence) FROM events WHERE kind='result' AND feed_id=? AND archive_date=?",
+            (feed, day.isoformat())).fetchone()
+        return int(row[0] or 0)
+
     def await_storage_receipt(self, primary: str, sequence: int, feed: str, day: date, data: bytes) -> bool:
         """Bind the exact exported analysis, audio and transcript to this publication."""
         destination = hashlib.sha256(primary.encode()).hexdigest()

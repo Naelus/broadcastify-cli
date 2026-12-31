@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .audio import combine_mp3_files, compare_archive_cuts, find_ffmpeg
 from .lan_sync import (
-    MAX_ARCHIVE_BLOCK_BYTES, MAX_BLOCKS_PER_DAY, RAW_ARCHIVE_PATTERN,
+    LAN_PROTOCOL, MAX_ARCHIVE_BLOCK_BYTES, MAX_BLOCKS_PER_DAY, RAW_ARCHIVE_PATTERN,
     ArchiveHashCache, LanArchiveSyncClient, LanSyncError, _archive_stamp_matches_day,
     normalize_peer_url,
 )
@@ -133,12 +133,33 @@ def _receipts(root: Path, primary: str):
         return {}
 
 
-def inventory(root: Path, primary: str = "", keep_days: int = 30) -> dict:
+def _result_index(root: Path, database: Path | None, feed: str = "", day: str = "") -> dict:
+    """Only offer rehydration for recordings still tracked at this exact location."""
+    if not database:
+        return {}
+    path = database.absolute()
+    if not _plain(path) or not path.is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            sql = "SELECT feed_id,archive_date,audio_path,transcript_path,audio_sha256,transcript_sha256 FROM feed_days"
+            rows = db.execute(sql + " WHERE feed_id=? AND archive_date=?", (feed, day)) if feed else db.execute(sql)
+            return {(f, d): (Path(a), Path(t), ha, ht) for f, d, a, t, ha, ht in rows
+                    if a and t and re.fullmatch("[0-9a-f]{64}", ha or "") and re.fullmatch("[0-9a-f]{64}", ht or "")
+                    and Path(a).parent == root / f / d.replace("-", "")
+                    and Path(a).name == f"combined_{f}_{d.replace('-', '')}.mp3"
+                    and Path(t) == Path(a).parent / "transcripts" / (Path(a).stem + ".json")}
+    except sqlite3.Error:
+        return {}
+
+
+def inventory(root: Path, primary: str = "", keep_days: int = 30, *, database: Path | None = None) -> dict:
     """Lightweight retention projection only; a receipt is not a raw-block backup."""
     root = root.resolve()
     if not 3 <= keep_days <= 3650:
         raise ValueError("Choose between 3 and 3650 days to keep.")
     receipts = _receipts(root, primary)
+    results = _result_index(root, database) if primary else {}
     cutoff = date.today() - timedelta(days=keep_days - 1)
     days = []
     for feed in sorted(root.iterdir()):
@@ -165,6 +186,12 @@ def inventory(root: Path, primary: str = "", keep_days: int = 30) -> dict:
                 blocks = _source_state(files)
                 row.update(version=meta["timeline_version"], blocks=len(files),
                            missing=len(files)-len(blocks), size=sum(v[1] for v in blocks.values()))
+                saved = results.get((feed.name, label))
+                if saved and not recent:
+                    audio, transcript, _, _ = saved
+                    if _plain(transcript.parent):
+                        row["missing_result"] = sum(not p.is_file() for p in
+                                                    (audio, transcript, transcript.with_suffix(".txt")))
             except (ValueError, OSError, TypeError, KeyError, RuntimeError):
                 pass  # Show unknown or changing days; never count them toward retention.
             days.append(row)
@@ -172,7 +199,8 @@ def inventory(root: Path, primary: str = "", keep_days: int = 30) -> dict:
     return dict(days=days, keep_days=keep_days, legacy=sum(d["version"] == 2 for d in days),
                 receipts=sum(bool(d["receipt"]) for d in days),
                 outside_bytes=sum(d["size"] for d in days if d["outside"] and not d["missing"]),
-                needs_review=sum(not d["recent"] and (not d["version"] or bool(d["missing"])) for d in days))
+                needs_review=sum(not d["recent"] and (not d["version"] or bool(d["missing"])
+                                                       or bool(d.get("missing_result"))) for d in days))
 
 
 def inspect_day(root: Path, feed: str, day: date, *, compare_primary: str = "",
@@ -233,7 +261,17 @@ def inspect_day(root: Path, feed: str, day: date, *, compare_primary: str = "",
                 (candidate / "review.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
                 unchanged()
                 candidate.rename(destination)
+        # Compare at the first divergence, not at the next boundary. Earlier
+        # corrections shift subsequent joins by different amounts.
+        timeline = json.loads((destination / meta["combined_file"]).with_suffix(".manifest.json").read_bytes())
+        for change in cuts["changes"]:
+            row = timeline["sources"][change["after_block"] - 1]
+            new_end = row["combined_start_seconds"] + row["trimmed_duration_seconds"]
+            change["preview_at"] = round(max(0, new_end - max(0, change["delta_seconds"])), 3)
         result["preview"] = str(destination)
+        recording = files[0].parent / meta["combined_file"]
+        if _plain(recording) and recording.is_file():
+            result["recording"] = str(recording)
     return result
 
 
@@ -284,6 +322,43 @@ def _export_folder(root: Path, feed: str, day: date, kind: str) -> Path:
     return target
 
 
+def verify_backups(root: Path, overview: dict, primary: str, progress) -> None:
+    """One explicit, sequential pass. A missing publication is not a failed backup."""
+    client, peer = _primary(primary)
+    targets = [d for d in overview["days"] if not d["recent"]]
+    verified = published = failed = consecutive = 0
+    with client._lan_session() as session:
+        for index, row in enumerate(targets, 1):
+            with session.post(peer + "/api/lan/v1/storage-verify", headers=client._headers(),
+                              json={"feed": row["feed"], "day": row["day"]},
+                              timeout=(client.connect_timeout, client.read_timeout),
+                              allow_redirects=False, stream=True) as response:
+                if response.status_code == 409:
+                    row["backup"] = "Check NAS"
+                    failed += 1
+                    consecutive += 1
+                else:
+                    response.raise_for_status()
+                    data = client._bounded_json(response, 4096)
+                    if (not isinstance(data, dict) or data.get("protocol") != LAN_PROTOCOL
+                            or data.get("verified") is not True or not isinstance(data.get("receipt"), bool)):
+                        raise LanSyncError("Unexpected storage verification response.")
+                    verified += 1
+                    consecutive = 0
+                    published += int(data["receipt"])
+                    row["backup"] = "NAS verified" if data["receipt"] else "Verified · no publication"
+            progress(index, len(targets))
+            if consecutive == 3:
+                break  # Do not hammer a busy or misconfigured primary.
+    current = _receipts(root.resolve(), primary)
+    for row in overview["days"]:
+        row["receipt"] = current.get((row["feed"], row["day"]), "")
+    overview["days"].sort(key=lambda r: r.get("backup") != "Check NAS")
+    overview.update(receipts=sum(bool(r["receipt"]) for r in overview["days"]),
+                    verified=verified, published=published, rejected=failed,
+                    unchecked=len(targets) - verified - failed)
+
+
 def _review_record(destination: Path):
     path = destination / "review.json"
     if not _plain(path) or not path.is_file() or path.stat().st_size > 1_000_000:
@@ -292,6 +367,65 @@ def _review_record(destination: Path):
     if not isinstance(value, dict):
         raise ValueError("Review the existing export before continuing.")
     return value
+
+
+def restore_result(root: Path, database: Path, feed: str, day: date, primary: str) -> dict:
+    """Explicitly fill holes in a still-indexed working copy. No overwrite or re-import."""
+    if day > date.today() - timedelta(days=3):
+        raise ValueError("Growing days must use the active schedule.")
+    root = root.resolve()
+    _, files, manifest_hash = _snapshot(root, feed, day)
+    key = (feed, day.isoformat())
+    saved = _result_index(root, database, *key).get(key)
+    if not saved:
+        raise ValueError("Cannot verify the expected recording and transcript from this library.")
+    audio, transcript, audio_hash, transcript_hash = saved
+    paths = {"audio": audio, "json": transcript, "text": transcript.with_suffix(".txt")}
+    if (audio.parent != files[0].parent or not _plain(transcript.parent)
+            or not all(_plain(path) for path in paths.values())):
+        raise ValueError("Check the local paths before restoring this day.")
+    missing = [k for k, p in paths.items() if not p.exists()]
+    if not missing:
+        raise ValueError("The recording and transcript are already present.")
+    client, peer = _primary(primary)
+    fingerprints, _ = client._transcript_fingerprints(peer, feed, day)
+    for fingerprint in fingerprints:
+        inventory_rows, _ = client._transcript_inventory(peer, feed, day, fingerprint)
+        group = {r.kind: r for r in inventory_rows if r.audio_filename == audio.name}
+        if (set(group) == {"audio", "manifest", "json", "text"}
+                and group["audio"].sha256 == audio_hash and group["json"].sha256 == transcript_hash
+                and group["manifest"].sha256 == manifest_hash):
+            break
+    else:
+        raise ValueError("No NAS copy matches the exact recording, transcript and local timeline.")
+    for kind, path in paths.items():
+        if kind not in missing and (not path.is_file() or client.hashes.sha256(path) != group[kind].sha256):
+            raise ValueError("A local copy differs from the NAS. No files were restored.")
+    _space_check(root, sum(group[k].size for k in missing))
+    with tempfile.TemporaryDirectory(prefix=".restoring-", dir=root) as staging:
+        staged = {k: Path(staging) / paths[k].name for k in missing}
+        for kind, path in staged.items():
+            client._download_transcript_artifact(peer, group[kind], path)
+        data = json.loads(staged.get("json", transcript).read_bytes())
+        if (data.get("audio_file") != audio.name or data.get("audio_sha256") != audio_hash
+                or data.get("rendered_text_sha256") != group["text"].sha256):
+            raise ValueError("The restored transcript does not reference these exact files.")
+        if (_result_index(root, database, *key).get(key) != saved
+                or _snapshot(root, feed, day)[2] != manifest_hash or not _plain(transcript.parent)):
+            raise ValueError("The saved day changed. Check the library again.")
+        transcript.parent.mkdir(exist_ok=True)
+        for kind, path in paths.items():
+            if kind in staged:
+                if path.exists() or path.is_symlink():
+                    raise ValueError("A file appeared during retrieval. Check the day again.")
+            elif not _plain(path) or ArchiveHashCache().sha256(path) != group[kind].sha256:
+                raise ValueError("A local file changed during retrieval. Check the day again.")
+        # Publish the JSON last. A concurrent creator wins, never overwritten.
+        # Each link is an independently verified complete file and retry skips it.
+        for kind in ("audio", "text", "json"):
+            if kind in staged:
+                os.link(staged[kind], paths[kind])
+    return {"restored": len(missing), "size": sum(group[k].size for k in missing)}
 
 
 def recover_missing(root: Path, feed: str, day: date, primary: str) -> dict:

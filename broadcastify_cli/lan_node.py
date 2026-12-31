@@ -298,14 +298,20 @@ def create_lan_node_server(
                     primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
                     if not primary or urlparse(normalize_peer_url(primary)).hostname != self.client_address[0]:
                         raise FileNotFoundError
+                    sequence = int((query.get("receipt_sequence") or ["0"])[0])
+                    checking = query.get("verify_existing") == ["1"]
+                    if checking:
+                        with PipelineSyncStore(catalog.output_dir) as journal:
+                            sequence = journal.latest_publication(feed, day)
                     with AnalysisStore(relay_database_path) as store:
                         value = {"day": export_day(store, feed, day)}
-                    sequence = int((query.get("receipt_sequence") or ["0"])[0])
                     if value["day"] and 0 < sequence < 2**63:
                         with PipelineSyncStore(catalog.output_dir) as journal:
                             if journal.await_storage_receipt(normalize_peer_url(primary), sequence,
                                                             feed, day, revision_bytes(value["day"])):
                                 value["receipt_sequence"] = sequence
+                            elif checking:
+                                raise LanSyncError("The publication changed during backup verification.")
                 elif kind == "transcript":
                     value = _transcript_payload(library, feed, day,
                         max(0, int((query.get("offset") or [0])[0])),

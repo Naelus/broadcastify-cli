@@ -575,6 +575,7 @@ public sealed partial class MainWindow : Window
 
     private void ShowPage(string page)
     {
+        if (page != "system") StopCarePlayback();
         LibraryPage.Visibility = page == "library" ? Visibility.Visible : Visibility.Collapsed;
         SystemPage.Visibility = page == "system" ? Visibility.Visible : Visibility.Collapsed;
         ArchivePage.Visibility = page == "archive" ? Visibility.Visible : Visibility.Collapsed;
@@ -1298,6 +1299,7 @@ public sealed partial class MainWindow : Window
         NasSpeakerToggle.IsOn = settings.NasSpeakerEnabled;
         OperationAlertToggle.IsOn = settings.OperationalAlerts;
         QuietAlertCheck.IsChecked = settings.QuietAlertsAtNight;
+        CareRetention.SelectedIndex = settings.RetentionEstimateDays switch { 7 => 0, 90 => 2, _ => 1 };
         LanShareToggle.IsOn = settings.LanShareEnabled;
         LanSharePortBox.Value = Math.Clamp(settings.LanSharePort, 1024, 65535);
         var savedAnalysisKey = CredentialStore.TryLoadAnalysisKey();
@@ -2108,6 +2110,7 @@ public sealed partial class MainWindow : Window
         AppDiagnostics.AppendLifecycle("window closed; releasing foreground work");
         _windowClosed = true;
         _auditCancellation?.Cancel();
+        StopCarePlayback();
         _settingsSaveTimer?.Stop();
         _systemActivityTimer?.Stop();
         _pipelineCancellation?.Cancel();
@@ -2176,6 +2179,7 @@ public sealed partial class MainWindow : Window
             NasSpeakerEnabled = NasSpeakerToggle.IsOn,
             OperationalAlerts = OperationAlertToggle.IsOn,
             QuietAlertsAtNight = QuietAlertCheck.IsChecked == true,
+            RetentionEstimateDays = CareRetention.SelectedIndex switch { 0 => 7, 2 => 90, _ => 30 },
             LanShareEnabled = LanShareToggle.IsOn,
             LanSharePort = RequiredInteger(LanSharePortBox.Value, 8766),
             LastAreaProfileName = _lastAreaProfileName,
@@ -2260,6 +2264,7 @@ public sealed partial class MainWindow : Window
 
         foreach (var comboBox in new[]
                  {
+                     CareRetention,
                      HardwareProfileComboBox,
                      ModelComboBox,
                      AsrEngineComboBox,
@@ -6615,6 +6620,7 @@ public sealed partial class MainWindow : Window
     private async Task ReleaseMediaForArchiveMutationAsync(
         bool recreatePlayers = true)
     {
+        StopCarePlayback();
         var hadMediaSource = _libraryMediaPlayer.Source is not null
             || _incidentMediaPlayer.Source is not null
             || _areaStoryMediaPlayer.Source is not null;

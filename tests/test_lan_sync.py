@@ -394,6 +394,11 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
     with monkeypatch.context() as local:
         local.setattr(socket, "getfqdn", lambda name: name)
         follower = create_server(storage, host="127.0.0.2", port=0, working_dir=tmp_path)
+    primary = f"http://127.0.0.2:{follower.server_port}"
+    monkeypatch.setenv("BROADCASTIFY_PRIMARY_URL", primary)
+    follower.quiet = True
+    web = threading.Thread(target=follower.serve_forever, daemon=True)
+    web.start()
     try:
         other = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
         try:
@@ -412,6 +417,55 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
             assert store.get_latest_daily_summary(replica["id"])["summary"] == "Verified dispatch."
         published = storage / folder / source.name
         previous = published.read_bytes()
+        # A pre-receipt day can be verified without reimporting or republishing
+        # anything. Neither a mismatched transcript nor a damaged backup counts.
+        from broadcastify_cli.day_replica import verify_existing_day
+        backup = next((published.parents[1] / ".storage-versions").glob("*.analysis.json"))
+        original = backup.read_bytes()
+        backup.rename(tmp_path / "earlier-record")
+        with PipelineSyncStore(master) as journal:
+            sequence = journal.latest_publication(feed, day)
+            with journal.connection as db:
+                db.execute("UPDATE storage_receipts SET verified_at=NULL")
+            published.write_bytes(b"conflicting transcript")
+            with pytest.raises(ValueError, match="do not match"):
+                verify_existing_day(client, storage, feed, day)
+            assert not backup.exists() and journal.storage_progress(primary) == (0, 1)
+            published.write_bytes(previous)
+            from broadcastify_cli.archive_health import inventory, verify_backups
+            overview = inventory(master, primary)
+            verify_backups(master, overview, primary, lambda *_: None)
+            assert overview["verified"] == overview["published"] == overview["receipts"] == 1
+            assert backup.read_bytes() == original and journal.storage_progress(primary) == (1, 1)
+            assert journal.latest_publication(feed, day) == sequence
+            backup.write_bytes(b"needs review")
+            with pytest.raises(ValueError, match="failed verification"):
+                verify_existing_day(client, storage, feed, day)
+            verify_backups(master, overview, primary, lambda *_: None)
+            assert overview["rejected"] == 1 and overview["verified"] == 0
+            assert backup.read_bytes() == b"needs review"
+            backup.write_bytes(original)
+        # Repair a missing working copy through both HTTP endpoints, not a
+        # provider download. A conflicting local sibling must block all writes.
+        from broadcastify_cli.archive_health import restore_result
+        database = master / "broadcastify-analysis.sqlite3"
+        held = tmp_path / "reference.mp3"
+        recording.rename(held)
+        source.rename(tmp_path / "reference.json")
+        rendered = source.with_suffix(".txt")
+        text = rendered.read_bytes()
+        rendered.write_bytes(b"a manual edit")
+        assert inventory(master, primary, database=database)["days"][0]["missing_result"] == 2
+        with pytest.raises(ValueError, match="differs"):
+            restore_result(master, database, feed, day, primary)
+        assert not recording.exists() and not source.exists() and rendered.read_bytes() == b"a manual edit"
+        rendered.write_bytes(text)
+        restored = restore_result(master, database, feed, day, primary)
+        assert restored["restored"] == 2 and restored["size"] == len(previous) + held.stat().st_size
+        assert source.read_bytes() == previous and recording.read_bytes() == held.read_bytes()
+        assert inventory(master, primary, database=database)["days"][0]["missing_result"] == 0
+        with pytest.raises(ValueError, match="already present"):
+            restore_result(master, database, feed, day, primary)
         corrected = b"Verified correction.\n"
         source.with_suffix(".txt").write_bytes(corrected)
         payload = json.loads(previous)
@@ -464,6 +518,8 @@ def test_primary_storage_serves_corrected_master_and_retains_previous_revision(
         for version in (original, growing):
             assert (history / f"{hashlib.sha256(version).hexdigest()}-{recording.name}").read_bytes() == version
     finally:
+        follower.shutdown()
+        web.join(timeout=3)
         follower.server_close()
         server.shutdown()
         server.server_close()

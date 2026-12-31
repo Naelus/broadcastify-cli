@@ -81,6 +81,12 @@ def test_overlaps_restore_the_original_stream_despite_rounded_clocks(tmp_path: P
     report = inspect_day(library, "90001", day, preview=True)
     assert report["short_seconds"] == pytest.approx(2560 * 576 / 22050 - 60, abs=.01)
     assert report["repeat_seconds"] == pytest.approx(60 - 1880 * 576 / 22050, abs=.01)
+    first, second = report["changes"]
+    assert first["original_at"] == pytest.approx(60)
+    assert first["preview_at"] == pytest.approx(60, abs=.002)
+    assert second["original_at"] == pytest.approx(60 + 1880 * 576 / 22050, abs=.002)
+    assert second["preview_at"] == pytest.approx((2560 + 1880) * 576 / 22050, abs=.002)
+    assert Path(report["recording"]) == folder / out.name
     assert (Path(report["preview"]) / out.name).read_bytes() == original
     assert report["decode"] == "clean"
     assert inspect_day(library, "90001", day, preview=True)["preview"] == report["preview"]

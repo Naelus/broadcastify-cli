@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Windows.Media.Core;
+using Windows.Media.Playback;
 
 namespace BroadcastifyCli.WinUI;
 
@@ -9,10 +11,73 @@ public sealed partial class MainWindow
     private JsonElement[] _careDays = [];
     private string _careRoot = "";
     private string _careFolder = "";
+    private string _careRecording = "";
+    private JsonElement[] _careCuts = [];
+    private MediaPlayer? _carePlayer;
+    private MediaSource? _careSource;
+    private FileStream? _careStream;
     private DateTimeOffset _nextNoticeRead;
     private CancellationTokenSource? _auditCancellation;
 
     private void CareStop_Click(object sender, RoutedEventArgs e) => _auditCancellation?.Cancel();
+
+    private void ArchiveCare_Collapsed(Expander sender, ExpanderCollapsedEventArgs args) => StopCarePlayback();
+    private void CareCut_SelectionChanged(object sender, SelectionChangedEventArgs args) => StopCarePlayback();
+
+    private void StopCarePlayback()
+    {
+        if (_carePlayer is { } player)
+        {
+            _carePlayer = null;
+            player.Pause();
+            player.Source = null;
+            player.Dispose();
+        }
+        _careSource?.Dispose();
+        _careSource = null;
+        _careStream?.Dispose();
+        _careStream = null;
+        if (CarePlaying is not null) CarePlaying.Text = "";
+    }
+
+    private static string CareTime(double seconds)
+    {
+        var offset = TimeSpan.FromSeconds(seconds);
+        return $"{(int)offset.TotalHours:D2}:{offset.Minutes:D2}:{offset.Seconds:D2}";
+    }
+
+    private void CareListen_Click(object sender, RoutedEventArgs args)
+    {
+        StopCarePlayback();
+        var index = CareCut.SelectedIndex;
+        if (sender is not Button { Tag: string side } || index < 0 || index >= _careCuts.Length) return;
+        void Finish(MediaPlayer player, string message) => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_windowClosed || player != _carePlayer) return;
+            StopCarePlayback();
+            CarePlaying.Text = message;
+        });
+        try
+        {
+            if (_careRoot != PersistedOutputDirectory()) throw new InvalidOperationException("Check this library again.");
+            var preview = side == "preview";
+            var path = preview ? Path.Combine(_careFolder, Path.GetFileName(_careRecording)) : _careRecording;
+            var at = _careCuts[index].GetProperty(side + "_at").GetDouble();
+            _careStream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            _careSource = MediaSource.CreateFromStream(_careStream.AsRandomAccessStream(), "audio/mpeg");
+            var player = _carePlayer = new MediaPlayer();
+            player.MediaEnded += (p, _) => Finish(p, "Sample finished.");
+            player.MediaFailed += (p, _) => Finish(p, "Could not play this sample. Check the recording.");
+            player.Source = new MediaPlaybackItem(_careSource, TimeSpan.FromSeconds(Math.Max(0, at - 6)), TimeSpan.FromSeconds(24));
+            CarePlaying.Text = $"Playing {side} · change near {CareTime(at)}";
+            player.Play();
+        }
+        catch (Exception ex)
+        {
+            StopCarePlayback();
+            CarePlaying.Text = ex.Message;
+        }
+    }
 
     private async Task ShowRecentNoticesAsync()
     {
@@ -37,15 +102,20 @@ public sealed partial class MainWindow
             _ => row.GetProperty("recent").GetBoolean() ? "Growing" : "Check files",
         };
         if (row.GetProperty("missing").GetInt32() > 0) status = "Missing originals";
+        else if (row.TryGetProperty("missing_result", out var absent) && absent.GetInt32() > 0)
+            status = "Missing recording or transcript";
         else if (row.TryGetProperty("difference_seconds", out var difference))
             status = $"{difference}s · {row.GetProperty("uncertain")} uncertain";
         else if (row.TryGetProperty("skipped", out _)) status = "Skipped · check files";
+        else if (row.TryGetProperty("backup", out var backup)) status = backup.GetString() ?? status;
         return $"{row.GetProperty("day")} · {row.GetProperty("feed")} · {status}";
     }
 
     private void CareDay_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (CareActions is null) return;
+        StopCarePlayback();
+        CareCompare.Visibility = Visibility.Collapsed;
         CareActions.Visibility = CarePreview.Visibility = CareOpen.Visibility = Visibility.Collapsed;
         CareResult.Text = "";
         var index = CareDay.SelectedIndex;
@@ -63,6 +133,8 @@ public sealed partial class MainWindow
             return;
         }
         CareActions.Visibility = Visibility.Visible;
+        CareRestore.Visibility = day.TryGetProperty("missing_result", out var absent) && absent.GetInt32() > 0
+            ? Visibility.Visible : Visibility.Collapsed;
         CareRecover.Visibility = missing > 0 && !day.GetProperty("recent").GetBoolean()
             ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -72,6 +144,8 @@ public sealed partial class MainWindow
         if (_worker is null || WorkerClient.IsPreview || !CareControls.IsEnabled ||
             sender is not Button { Tag: string action }) return;
         CareControls.IsEnabled = false;
+        StopCarePlayback();
+        CareCompare.Visibility = Visibility.Collapsed;
         CareOpen.Visibility = Visibility.Collapsed;
         try
         {
@@ -79,9 +153,10 @@ public sealed partial class MainWindow
             var keep = int.Parse((string)((ComboBoxItem)CareRetention.SelectedItem).Tag);
             var selection = CareDay.SelectedIndex;
             var day = selection >= 0 ? _careDays[selection] : default;
-            if (action != "inventory" && (root != _careRoot || (selection < 0 && action != "audit")))
+            var bulk = action is "audit" or "backups";
+            if (action != "inventory" && (root != _careRoot || (selection < 0 && !bulk)))
                 throw new InvalidOperationException("Check this library first.");
-            if (action == "audit")
+            if (bulk)
             {
                 _auditCancellation = new();
                 CareStop.Visibility = Visibility.Visible;
@@ -91,8 +166,10 @@ public sealed partial class MainWindow
             {
                 "inventory" => "Reading local timelines and publication receipts…",
                 "audit" => "Starting the local audio check…",
+                "backups" => "Checking retained days on the primary NAS…",
                 "preview" => "Preparing a separate recording for review…",
                 "recover" => "Verifying and retrieving missing originals…",
+                "restore" => "Checking the exact saved timeline, audio and transcript before restoration…",
                 "compare" => "Checking original files against the primary NAS…",
                 _ => "Checking the actual audio at each join…",
             };
@@ -104,11 +181,11 @@ public sealed partial class MainWindow
             }, token, (done, total) => DispatcherQueue.TryEnqueue(() =>
             {
                 if (!_windowClosed && _auditCancellation?.Token == token)
-                    CareResult.Text = $"Checked {done} of {total} legacy recordings…";
+                    CareResult.Text = $"Checked {done} of {total} older days…";
             }));
             if (_windowClosed) return;
             if (root != PersistedOutputDirectory()) throw new InvalidOperationException("The library changed. Check it again.");
-            if (action is "inventory" or "audit")
+            if (action == "inventory" || bulk)
             {
                 _careRoot = root;
                 CareDay.SelectedIndex = -1;
@@ -121,12 +198,30 @@ public sealed partial class MainWindow
                 var legacyBytes = _careDays.Where(r => r.GetProperty("version").GetInt32() == 2 &&
                     !r.GetProperty("recent").GetBoolean()).Sum(r => r.GetProperty("size").GetInt64());
                 CareAuditHint.Visibility = CareAudit.Visibility = legacyBytes > 0 ? Visibility.Visible : Visibility.Collapsed;
+                BackupChecks.Visibility = _careDays.Any(r => !r.GetProperty("recent").GetBoolean())
+                    && !string.IsNullOrWhiteSpace(AppSettingsStore.Load().PrimaryStorageUrl)
+                        ? Visibility.Visible : Visibility.Collapsed;
                 CareAuditHint.Text = $"Reads up to {legacyBytes / 1073741824d:F2} GiB once. Leaves recent days and saved work alone.";
                 if (action == "audit")
                     CareSummary.Text += $"\nChecked {result.GetProperty("audited")} days; {result.GetProperty("skipped")} skipped. " +
                         $"{result.GetProperty("differences")} differences in {result.GetProperty("verified")} verified joins; " +
                         $"{result.GetProperty("uncertain")} uncertain. Largest total timing differences first.";
+                if (action == "backups")
+                    CareSummary.Text += $"\nVerified {result.GetProperty("verified")} NAS days, including " +
+                        $"{result.GetProperty("published")} with Windows publications. " +
+                        $"{result.GetProperty("rejected")} need review; {result.GetProperty("unchecked")} not checked. " +
+                        "Problem days are listed first. Original blocks are checked separately.";
                 CareResult.Text = _careDays.Length == 0 ? "No recordings found." : "Select a day to inspect.";
+                return;
+            }
+            if (result.TryGetProperty("restored", out var restored))
+            {
+                CareDay.SelectedIndex = -1;
+                _careDays = [];
+                CareDay.ItemsSource = null;
+                CareSummary.Text = "Run Check library to refresh the file counts.";
+                CareRestore.Visibility = Visibility.Collapsed;
+                CareResult.Text = $"Restored {restored} verified files from the NAS. Refresh Library to see this day.";
                 return;
             }
             if (result.TryGetProperty("preview", out var folder))
@@ -153,6 +248,20 @@ public sealed partial class MainWindow
                     (result.GetProperty("complete").GetBoolean() ? "Complete set verified." : "No matching day completion proof.");
             if (action == "preview")
             {
+                if (result.TryGetProperty("recording", out var recording))
+                {
+                    _careRecording = recording.GetString()!;
+                    _careCuts = result.GetProperty("changes").EnumerateArray()
+                        .OrderByDescending(c => Math.Abs(c.GetProperty("delta_seconds").GetDouble())).ToArray();
+                    CareCut.ItemsSource = _careCuts.Select(c =>
+                    {
+                        var delta = c.GetProperty("delta_seconds").GetDouble();
+                        var time = CareTime(c.GetProperty("original_at").GetDouble());
+                        return $"{time} · {Math.Abs(delta):0.##}s {(delta > 0 ? "cut short" : "repeated")}";
+                    }).ToArray();
+                    CareCut.SelectedIndex = 0;
+                    CareCompare.Visibility = Visibility.Visible;
+                }
                 CareResult.Text += "\nSeparate preview ready. The original is unchanged. ";
                 CareResult.Text += result.GetProperty("decode").GetString() switch
                 {

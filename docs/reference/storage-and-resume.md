@@ -4,7 +4,8 @@
 
 Open **System activity → Archive care → Check library** on the machine holding
 the files. The 7/30/90-day choice estimates original block bytes outside the
-selected window, excluding incomplete or unknown inventories. This is a
+selected window, excluding incomplete or unknown inventories. This choice
+is remembered on this device; it is a
 projection, not a cleanup policy or a promise that those bytes can be removed.
 A publication receipt proves a specific revision of the combined recording,
 transcript and analysis. It does not prove that all original blocks are backed up.
@@ -20,12 +21,30 @@ transcript and analysis. It does not prove that all original blocks are backed u
   and an absent completion proof are distinct outcomes. **Get missing originals
   from NAS** requires a matching, complete remote inventory and matching
   retained blocks. It retrieves only missing files, verifying each transfer.
+- **Verify NAS backups** checks older days one at a time on the paired primary.
+  The NAS checks its audio and transcript digests, summary, incidents and
+  citations against the Windows master. It can save a missing portable analysis
+  record, never replace a conflicting one. Only an actual publication can get
+  a receipt. A verified older day with no publication is still recoverable.
+  Stop at any point; rerunning rechecks the files without duplicating records.
+  Three consecutive rejections stop the check. Recent days use ordinary sync.
+- **Restore missing library files** appears for a still-indexed, older Windows
+  day with a retained timeline and missing combined MP3, JSON or text. The NAS
+  recording, transcript and timeline must match the saved revision, and every
+  surviving local file must agree. Only verified, absent files are added, never
+  replaced. If interrupted, recheck and resume. A missing timeline, different
+  local edits, or a missing database entry requires manual review.
 - **Build corrected preview** writes a separate recording and timing manifest
   for an older day with a proven timing difference. The app decodes the entire
   result and distinguishes a known warning reproduced in a source block.
-  A clean decode does not resolve uncertain joins. Listen before relying on it.
+  A clean decode does not resolve uncertain joins. On Windows choose a change
+  and play **Original** or **Preview** to compare up to 24 seconds around the
+  first differing audio. Each side uses its own timeline. Times are approximate;
+  listen before relying on a correction. The NAS page lists the largest changes
+  by their positions in the original recording.
 
-Explicit exports are kept at `<library>/.archive-review/` with a local
+Previews and original-block recovery copies are kept at
+`<library>/.archive-review/` with a local
 `review.json` record. Repeated requests reuse unchanged verified exports.
 Changed or conflicting copies are left for review. If an export is interrupted,
 review any staging directory there before removing it. Nothing here replaces

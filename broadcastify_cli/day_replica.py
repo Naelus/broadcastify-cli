@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import sqlite3
+import tempfile
+from contextlib import closing
 from typing import Any
+from urllib.parse import urlencode
 
 from .storage import AnalysisStore, sha256_file
 
@@ -50,6 +56,105 @@ def revision_bytes(value: dict[str, Any]) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _retain_revision(root: Path, value: dict[str, Any]) -> str:
+    """Publish once. Never replace an existing record, even during a concurrent sync."""
+    data = revision_bytes(value)
+    digest = hashlib.sha256(data).hexdigest()
+    versions = root / ".storage-versions"
+    if root.resolve() != root or versions.resolve() != versions or versions.is_symlink():
+        raise ValueError("Invalid storage revision directory.")
+    versions.mkdir(exist_ok=True)
+    receipt = versions / (digest + ".analysis.json")
+    if not receipt.exists():
+        with tempfile.TemporaryDirectory(prefix=".preparing-", dir=versions) as stage:
+            target = Path(stage) / receipt.name
+            with target.open("xb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(target, receipt)
+            except FileExistsError:
+                pass  # The other writer must have committed identical bytes.
+    if (receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size != len(data)
+            or receipt.read_bytes() != data):
+        raise ValueError("The retained analysis revision failed verification.")
+    return digest
+
+
+def _check_analysis(database: Path, value: dict) -> None:
+    """Compare evidence by content. SQLite row IDs differ across machines."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        row = db.execute("""SELECT d.id FROM feed_days d
+            WHERE feed_id=? AND archive_date=? AND audio_sha256=? AND transcript_sha256=?""",
+            (value["feed_id"], value["date"], value["audio_sha256"],
+             value["summary"]["transcript_sha256"])).fetchone()
+        if not row:
+            raise ValueError("The NAS index is not on the current revision.")
+        saved = db.execute("SELECT * FROM daily_summaries WHERE day_id=?", (row["id"],)).fetchone()
+        incidents = [dict(r) for r in db.execute("SELECT * FROM incidents WHERE day_id=?", (row["id"],))]
+
+    def comparable(summary, entries):
+        summary = dict(summary)
+        summary.pop("day_id")
+        fingerprints = {i["id"]: i["fingerprint"] for i in entries}
+        notable = json.loads(summary.pop("notable_incident_ids_json"))
+        items = sorted(revision_bytes({k: v for k, v in entry.items() if k not in {"id", "day_id"}})
+                       for entry in entries)
+        return summary, [fingerprints[i] for i in notable], items
+
+    if not saved or comparable(saved, incidents) != comparable(value["summary"], value["incidents"]):
+        raise ValueError("The NAS report or its evidence differs from Windows.")
+
+
+def verify_existing_day(client, root: Path, feed: str, day: date) -> dict:
+    """Verify an old replica without importing anything into its live library."""
+    if not client.primary_storage or not client.storage_database or not re.fullmatch("[0-9]{1,12}", feed):
+        raise ValueError("Only the paired primary archive can verify a backup.")
+    if day > date.today() - timedelta(days=3):
+        raise ValueError("Growing days are verified by normal synchronization.")
+    root = root.resolve()
+    folder = root / feed / day.strftime("%Y%m%d")
+    stem = f"combined_{feed}_{day:%Y%m%d}"
+    transcript = folder / "transcripts" / (stem + ".json")
+    audio = folder / (stem + ".mp3")
+
+    def identity():
+        result = []
+        for path in (audio, transcript):
+            if path.resolve() != path or not path.is_file() or path.is_symlink():
+                raise ValueError("Missing or unsafe local copy.")
+            stat = path.stat()
+            result.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        return result
+
+    before = identity()
+    response = client._master_request("GET", "/api/lan/v1/review/archive?" + urlencode({
+        "feed_id": feed, "date": day.isoformat(), "verify_existing": 1}))
+    value = response.get("day")
+    if (not value or value["feed_id"] != feed or value["date"] != day.isoformat()
+            or value["summary"]["transcript_sha256"] != sha256_file(transcript)
+            or value["audio_sha256"] != sha256_file(audio)):
+        raise ValueError("The recording and transcript do not match the committed Windows report.")
+    _check_analysis(Path(client.storage_database), value)
+    if identity() != before:
+        raise ValueError("The recording changed during verification.")
+    digest = _retain_revision(folder, value)
+    receipt = response.get("receipt_sequence")
+    confirmed = False
+    if receipt:
+        if type(receipt) is not int or receipt < 1:
+            raise ValueError("Unexpected publication sequence.")
+        result = client._master_request("POST", "/api/lan/v1/storage-receipt",
+                                        {"sequence": receipt, "digest": digest})
+        confirmed = result.get("accepted") is True
+        if not confirmed:
+            raise ValueError("The publication changed. Repeat verification on the latest copy.")
+    return {"verified": True, "receipt": confirmed}
+
+
 def receive_day(database: Path, feed: str, day: date, transcript: Path, value: dict[str, Any]) -> str:
     """Resolve IDs on the destination. A different recording cannot inherit citations."""
     root = transcript.parent.parent.absolute()
@@ -60,18 +165,7 @@ def receive_day(database: Path, feed: str, day: date, transcript: Path, value: d
             or digest != sha256_file(transcript) or value["audio_sha256"] != sha256_file(audio)):
         raise ValueError("The analysis does not match the accepted recording and transcript.")
     # Keep the original portable record for recovery, independent of local row IDs.
-    data = revision_bytes(value)
-    versions = root / ".storage-versions"
-    if not versions.is_dir() or versions.resolve() != versions:
-        raise ValueError("Invalid storage revision directory.")
-    receipt = versions / (hashlib.sha256(data).hexdigest() + ".analysis.json")
-    if not receipt.exists():
-        tmp = receipt.with_suffix(".partial")
-        with tmp.open("xb") as handle:
-            handle.write(data)
-        tmp.replace(receipt)
-    if receipt.is_symlink() or receipt.read_bytes() != data:
-        raise ValueError("The retained analysis revision failed verification.")
+    revision = _retain_revision(root, value)
     with AnalysisStore(database) as store:
         imported = store.import_transcript(feed, day, transcript, audio, audio.with_suffix(".manifest.json"))
         if imported.transcript_sha256 != digest:
@@ -116,4 +210,4 @@ def receive_day(database: Path, feed: str, day: date, transcript: Path, value: d
             vectors[model].append((by_index[index], text_hash, dimensions, base64.b64decode(encoded, validate=True)))
         for model, rows in vectors.items():
             store.save_embeddings("passage", rows, model)
-    return hashlib.sha256(data).hexdigest()
+    return revision

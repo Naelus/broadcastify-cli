@@ -521,7 +521,7 @@
                                 <InfoBar x:Name="SystemActivityInfoBar" IsOpen="True" IsClosable="False"
                                          Severity="Informational" Title="Checking coordinated work"
                                          Message="The app is reading non-secret state from this Windows master's local coordinator." />
-                                <Expander x:Name="ArchiveCarePanel" Header="Archive care" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Expander x:Name="ArchiveCarePanel" Header="Archive care" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Collapsed="ArchiveCare_Collapsed">
                                     <StackPanel Spacing="10">
                                         <TextBlock Text="Review old recording joins, NAS copies and disk usage. Checks run only on request. Nothing is deleted or replaced." TextWrapping="Wrap" />
                                         <ContentControl x:Name="CareControls" HorizontalContentAlignment="Stretch">
@@ -535,6 +535,10 @@
                                             <TextBlock x:Name="CareSummary" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                                             <Button x:Name="CareAudit" Content="Check all older joins" Visibility="Collapsed" Tag="audit" Click="ArchiveCare_Click" />
                                             <TextBlock x:Name="CareAuditHint" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap" />
+                                            <StackPanel x:Name="BackupChecks" Spacing="4" Visibility="Collapsed">
+                                                <Button Content="Verify NAS backups" Tag="backups" Click="ArchiveCare_Click" />
+                                                <TextBlock Text="Ask the NAS to verify older recordings, transcripts and reports, and save missing recovery records. Reads one day at a time. Does not replace files or process recent days." TextWrapping="Wrap" FontSize="12" />
+                                            </StackPanel>
                                             <ComboBox x:Name="CareDay" Header="Recording to inspect" HorizontalAlignment="Stretch"
                                                       SelectionChanged="CareDay_SelectionChanged" />
                                             <StackPanel x:Name="CareActions" Spacing="8" Visibility="Collapsed">
@@ -542,11 +546,25 @@
                                                 <Button Content="Compare originals with NAS" Tag="compare" Click="ArchiveCare_Click" />
                                                 <Button x:Name="CarePreview" Content="Build corrected preview" Tag="preview" Click="ArchiveCare_Click" Visibility="Collapsed" />
                                                 <Button x:Name="CareRecover" Content="Get missing originals from NAS" Tag="recover" Click="ArchiveCare_Click" Visibility="Collapsed" />
+                                                <StackPanel x:Name="CareRestore" Visibility="Collapsed" Spacing="4">
+                                                    <Button Content="Restore missing library files" Tag="restore" Click="ArchiveCare_Click" />
+                                                    <TextBlock Text="Add only missing combined audio or transcript files back to this day. Existing files must match and will not be replaced." TextWrapping="Wrap" FontSize="12" />
+                                                </StackPanel>
                                                 <TextBlock Text="Previews and recovery copies stay in .archive-review, outside the live days. No transcripts or reports are changed." TextWrapping="Wrap" FontSize="12" />
                                             </StackPanel>
                                           </StackPanel>
                                         </ContentControl>
                                         <TextBlock x:Name="CareResult" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                        <StackPanel x:Name="CareCompare" Visibility="Collapsed" Spacing="6">
+                                            <ComboBox x:Name="CareCut" Header="Compare an audio change · largest first" HorizontalAlignment="Stretch" SelectionChanged="CareCut_SelectionChanged" />
+                                            <TextBlock Text="Each sample plays for up to 24 seconds, starting about 6 seconds before the change. Times are approximate." FontSize="12" TextWrapping="Wrap" />
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <Button Content="Original" Tag="original" Click="CareListen_Click" />
+                                                <Button Content="Preview" Tag="preview" Click="CareListen_Click" />
+                                                <Button Content="Stop" Click="CareListen_Click" />
+                                            </StackPanel>
+                                            <TextBlock x:Name="CarePlaying" TextWrapping="Wrap" />
+                                        </StackPanel>
                                         <Button x:Name="CareStop" Content="Stop checking" Visibility="Collapsed" Click="CareStop_Click" />
                                         <Button x:Name="CareOpen" Content="Open review folder" Visibility="Collapsed" Click="CareOpen_Click" />
                                     </StackPanel>

@@ -451,6 +451,7 @@ def compare_archive_cuts(files: list[Path], sources: list[dict]) -> tuple[dict, 
             differences.append({
                 "after_block": i + 1,
                 "old_end": round(float(sources[i]["combined_start_seconds"]) + previous, 3),
+                "original_at": round(float(sources[i]["combined_start_seconds"]) + min(previous, part.seconds), 3),
                 "delta_seconds": round(delta, 3),
             })
     return {

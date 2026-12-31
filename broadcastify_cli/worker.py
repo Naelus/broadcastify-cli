@@ -1535,19 +1535,27 @@ def archive_care(output_dir: str, payload: dict[str, Any]) -> int:
     root = Path(output_dir)
     primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
     action = payload.get("action")
-    if action in ("inventory", "audit"):
-        result = archive_health.inventory(root, primary, int(payload["keep_days"]))
-        if action == "audit":
+    if action in ("inventory", "audit", "backups"):
+        result = archive_health.inventory(root, primary, int(payload["keep_days"]), database=DEFAULT_DATABASE)
+        if action != "inventory":
             def progress(done, total):
                 if done == 1 or done % 5 == 0 or done == total:
                     emit({"type": "archive_progress", "done": done, "total": total})
-            archive_health.audit_legacy(root, result, progress)
+            if action == "audit":
+                archive_health.audit_legacy(root, result, progress)
+            else:
+                try:
+                    archive_health.verify_backups(root, result, primary, progress)
+                except (requests.RequestException, LanSyncError) as exc:
+                    raise ValueError("Verify the primary NAS connection and version. Completed checks are retained.") from exc
     else:
         feed = str(payload["feed"])
         day = date.fromisoformat(payload["day"])
         try:
             if action == "recover":
                 result = archive_health.recover_missing(root, feed, day, primary)
+            elif action == "restore":
+                result = archive_health.restore_result(root, DEFAULT_DATABASE, feed, day, primary)
             elif action in ("inspect", "compare", "preview"):
                 if action == "compare" and not primary:
                     raise ValueError("Configure a primary NAS under Settings first.")

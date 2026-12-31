@@ -2624,6 +2624,10 @@ def create_server(
                 if parsed.path.startswith(nas_speech.ROUTE):
                     self._speaker_request(parsed.path, upload=True)
                     return
+                if parsed.path == "/api/lan/v1/storage-verify":
+                    self._require_paired_master()
+                    self._verify_storage_copy()
+                    return
                 if parsed.path.startswith("/api/lan/v1/acquisition/"):
                     self._require_lan_access()
                     self._post_lan_acquisition(parsed.path)
@@ -3844,17 +3848,37 @@ def create_server(
             if origin and origin not in expected_origins:
                 raise WebRequestError(HTTPStatus.FORBIDDEN, "Cross-origin local actions are blocked.")
 
-        def _speaker_request(self, path: str, *, upload: bool, probe: bool = False) -> None:
+        def _verify_storage_copy(self) -> None:
+            from .day_replica import verify_existing_day
+
+            payload = self._body()
+            if not care_lock.acquire(blocking=False):
+                raise WebRequestError(409, "Another archive check is running.")
+            try:
+                verified = verify_existing_day(state.master_client, state.output_dir,
+                                               str(payload["feed"]), date.fromisoformat(payload["day"]))
+            except (TypeError, KeyError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                raise WebRequestError(409, "The NAS could not verify this copy. Check sync and preserved files.") from exc
+            finally:
+                care_lock.release()
+            self._json(200, {"protocol": LAN_PROTOCOL, **verified})
+
+        def _require_paired_master(self) -> None:
             self._require_lan_access()
-            configured = speaker_spool
             client = state.master_client
-            if (not configured or not client or not client.primary_storage
+            if (not client or not client.primary_storage
                     or self.client_address[0] != urlparse(client.master_url).hostname
                     or any(key in self.headers for key in (
                         "Origin", "Forwarded", "X-Forwarded-For", "CF-Connecting-IP",
                         "Transfer-Encoding",
                     ))):
                 raise WebRequestError(HTTPStatus.FORBIDDEN, "Direct paired-host access required.")
+
+        def _speaker_request(self, path: str, *, upload: bool, probe: bool = False) -> None:
+            self._require_paired_master()
+            configured = speaker_spool
+            if not configured:
+                raise WebRequestError(HTTPStatus.FORBIDDEN, "Speaker service is unavailable.")
             spool = Path(configured).resolve(strict=True)
             digest = path.removeprefix(nas_speech.ROUTE)
             try:

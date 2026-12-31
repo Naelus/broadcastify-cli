@@ -2054,6 +2054,13 @@ else {
   setInterval(readAlerts, 60000);
 }
 if (PREVIEW_BASE) byId("archiveCare").hidden = true;
+try {
+  const keep = localStorage.getItem(storageKey("archiveEstimateDays"));
+  if (["7", "30", "90"].includes(keep)) byId("careKeep").value = keep;
+} catch { /* Storage can be disabled in private browsing. */ }
+byId("careKeep").addEventListener("change", event => {
+  try { localStorage.setItem(storageKey("archiveEstimateDays"), event.target.value); } catch { /* Local preference only. */ }
+});
 byId("careDay").addEventListener("change", () => { byId("careResult").textContent = ""; });
 const careAudit = byId("careAudit"), careStop = byId("careStop");
 let careRows = [], stopAudit = false;
@@ -2124,6 +2131,11 @@ for (const action of ["inventory", "inspect", "audit"]) {
         notice.textContent = info.version === 2
           ? `${info.changes.length} differences in ${info.verified} proven joins; ${info.uncertain} uncertain. Estimated ${info.short_seconds}s cut short, ${info.repeat_seconds}s repeated. These are audio estimates, not speech counts.`
           : "This recording uses the content-based timeline. No legacy clock cuts to inspect.";
+        if (info.changes.length) {
+          const top = info.changes.sort((a, b) => Math.abs(b.delta_seconds) - Math.abs(a.delta_seconds)).slice(0, 3);
+          notice.textContent += " Largest changes in the original recording: " +
+            top.map(c => `${clock(c.original_at)} (${Math.abs(c.delta_seconds)}s ${c.delta_seconds > 0 ? "cut short" : "repeated"})`).join(", ") + ".";
+        }
       }
     } catch (error) {
       notice.textContent = error.message;
