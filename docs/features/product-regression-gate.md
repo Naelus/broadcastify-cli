@@ -130,6 +130,10 @@ through the same rendered E2E probe, repeats a same-version upgrade, verifies a
 product-data sentinel survives uninstall, performs a clean reinstall, and
 uninstalls again. The script refuses ordinary local execution and constrains
 all temporary installation cleanup to the runner temporary directory.
+It also interrupts and resumes the optional OpenVINO wheels and local report
+runtime. The latter must launch without a model, reject a missing Vulkan
+library, and remain discoverable offline after upgrade and reinstall.
+No driver setup or inference on private recordings is part of the CI job.
 
 The v0.4.32 pre-package validation passed all 418 offline tests, compiled the
 native application with no warnings or errors, and established the original

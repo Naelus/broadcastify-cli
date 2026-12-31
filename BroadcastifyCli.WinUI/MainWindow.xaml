@@ -1585,6 +1585,10 @@
                                                                TextWrapping="Wrap" VerticalAlignment="Center"
                                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                 </Grid>
+                                                <StackPanel x:Name="LocalReportsAddonPanel" Spacing="4" Visibility="Collapsed">
+                                                    <Button x:Name="LocalReportsAddonButton" Content="Set up local reports" Click="ManagedRuntimeInstall_Click" />
+                                                    <TextBlock Text="Optional llama.cpp server for local reports and Ask (Vulkan or CPU). Skip this if you already have a server. This does not install a model or change transcription." TextWrapping="Wrap" FontSize="12" />
+                                                </StackPanel>
                                                 <InfoBar x:Name="AnalysisSelfTestInfoBar" IsOpen="True" IsClosable="False"
                                                          Severity="Informational" Title="Analysis model not tested this session"
                                                          Message="The explicit test loads the selected model and generates a tiny structured response from synthetic text." />

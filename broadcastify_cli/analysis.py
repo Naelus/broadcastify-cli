@@ -997,16 +997,21 @@ def find_llama_server() -> str | None:
     if discovered:
         return discovered
     local_app_data = os.getenv("LOCALAPPDATA")
-    if not local_app_data:
-        return None
-    package_root = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
-    try:
-        candidates = sorted(
-            package_root.glob("ggml.llamacpp_*/llama-server.exe"), reverse=True
-        )
-    except OSError:
-        return None
-    return str(candidates[0]) if candidates else None
+    if local_app_data:
+        package_root = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+        try:
+            candidates = sorted(
+                package_root.glob("ggml.llamacpp_*/llama-server.exe"), reverse=True
+            )
+            if candidates:
+                return str(candidates[0])
+        except OSError:
+            pass
+    if configured:
+        return None  # Don't silently replace an explicit missing path with an add-on.
+    from .managed_runtime import managed_llama_server
+
+    return managed_llama_server()
 
 
 def huggingface_hub_cache_roots(

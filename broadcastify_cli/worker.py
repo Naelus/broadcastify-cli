@@ -1219,6 +1219,17 @@ def _profile_recovery_action(
             ),
         }
     if stage == "analysis":
+        provider = settings.get("analysis_provider", os.getenv("ANALYSIS_PROVIDER"))
+        endpoint = settings.get("analysis_endpoint", os.getenv("ANALYSIS_ENDPOINT"))
+        if (str(provider or "local").strip().lower() == "local"
+                and not str(endpoint or "").strip() and not os.getenv("LLAMA_SERVER_PATH")
+                and not find_llama_server()
+                and packaged_managed_runtime_status("llama-vulkan") is not None):
+            return {
+                "stage": stage, "kind": "install-managed-report-runtime",
+                "label": "Set up local reports",
+                "message": "Install the optional llama.cpp server, then test the local provider.",
+            }
         return {
             "stage": stage,
             "kind": "configure-analysis",

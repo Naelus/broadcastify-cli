@@ -104,7 +104,7 @@ The official [whisper.cpp project](https://github.com/ggml-org/whisper.cpp) docu
 
 ## Packaged Windows CUDA runtime
 
-The installed WinUI app exposes **Settings → Setup → Packaged CUDA runtime**.
+The installed WinUI app exposes **Settings → Processing → Packaged CUDA runtime**.
 This is an explicit add-on, not a hidden install and not a dependency on the
 source checkout. The base package carries uv 0.12.1, the current application
 wheel, their licenses, and `windows-managed-cuda-lock.txt`. SHA-256 metadata in
@@ -254,7 +254,7 @@ An existing llama.cpp/Ollama/LM Studio-style loopback server can be used instead
 
 ## Intel/OpenVINO
 
-Use **Settings → Setup → Set up OpenVINO Whisper** on packaged Windows x64
+Use **Settings → Processing → Set up OpenVINO Whisper** on packaged Windows x64
 Python 3.12, or `pip install -e ".[openvino]"` in a source environment.
 The Windows add-on lives outside the selected interpreter. Its dependency
 lock, staging and receipt are distinct from CUDA; a failed install cannot

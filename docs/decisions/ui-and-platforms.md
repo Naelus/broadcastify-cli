@@ -104,5 +104,7 @@ Real Windows, Linux, and TrueNAS paths are validated. Apple Metal support is
 implemented but a real Mac workflow and cross-platform keychain integration are
 not current priorities. The standalone Windows installer and explicit managed
 CUDA runtime are validated. OpenVINO is a separate opt-in add-on, so installing
-it cannot select a new interpreter for existing jobs. Packaged Vulkan and
-release signing remain open.
+it cannot select a new interpreter for existing jobs. Windows can also
+install a verified llama.cpp Vulkan/CPU fallback for local analysis without
+replacing an existing server. The separate Vulkan speech runtime and release
+signing remain open.

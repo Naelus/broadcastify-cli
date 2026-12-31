@@ -123,7 +123,7 @@ function Verify-InstalledRuntime {
     }
 }
 
-function Test-OpenVinoAddon([string]$Phase) {
+function Test-PackagedAddons([string]$Phase) {
     # Fresh install, simulated interruption after wheel installation, then
     # offline resume and reuse across product upgrades. Never fetch a model.
     $check = @'
@@ -158,9 +158,47 @@ import openvino_genai
 assert hasattr(openvino_genai, "WhisperPipeline")
 assert Path(openvino_genai.__file__).resolve().is_relative_to(Path(data).resolve())
 print("OpenVINO add-on verified:", phase)
+
+# Exercise the native report path without a system llama.cpp install, model,
+# driver registration or an active listener. A partial ZIP must not be runnable.
+from broadcastify_cli.analysis import find_llama_server
+from unittest.mock import patch
+os.environ.pop("LLAMA_SERVER_PATH", None)
+os.environ["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
+os.environ["LOCALAPPDATA"] = str(Path(data) / "empty-profile")
+def local_reports(progress=lambda _: None):
+    return runtime.install_managed_runtime("llama-vulkan", emit_progress=progress)
+if phase == "new":
+    def stop_download(event):
+        if event["message"].startswith("Downloading llama-"):
+            raise InterruptedError
+    try:
+        local_reports(stop_download)
+    except InterruptedError:
+        assert runtime.managed_runtime_status("llama-vulkan")["partial"]
+        assert find_llama_server() is None
+    else:
+        raise AssertionError("Report server download was not interrupted")
+    report = local_reports()
+else:
+    with patch("requests.get", side_effect=AssertionError("Unexpected download during reuse")):
+        report = local_reports()
+    assert report["reused"]
+assert report["ready"] and not report["python_path"]
+exe = Path(find_llama_server())
+assert exe.parent == Path(report["storage_path"]) and exe.is_relative_to(Path(data).resolve())
+if phase == "new":
+    backend = exe.with_name("ggml-vulkan.dll")
+    moved = backend.rename(backend.with_suffix(".interrupted"))
+    try:
+        assert find_llama_server() is None
+    finally:
+        moved.rename(backend)
+    assert Path(find_llama_server()) == exe
+print("Local report runtime verified:", phase)
 '@
     & $bundledPython -I -B -c $check $Phase $testDataDirectory $installDirectory
-    if ($LASTEXITCODE -ne 0) { throw "OpenVINO add-on verification failed: $Phase" }
+    if ($LASTEXITCODE -ne 0) { throw "Packaged add-on verification failed: $Phase" }
 }
 
 function Uninstall-Product {
@@ -189,10 +227,10 @@ try {
     }
 
     $beforeUpgrade = Get-Content -LiteralPath $sentinelPath -Raw
-    Test-OpenVinoAddon "new"
+    Test-PackagedAddons "new"
     Install-Product
     Verify-InstalledRuntime
-    Test-OpenVinoAddon "upgrade"
+    Test-PackagedAddons "upgrade"
     if ((Get-Content -LiteralPath $sentinelPath -Raw) -ne $beforeUpgrade) {
         throw "The retained lifecycle sentinel changed during same-version upgrade."
     }
@@ -207,7 +245,7 @@ try {
 
     Install-Product
     Verify-InstalledRuntime
-    Test-OpenVinoAddon "reinstall"
+    Test-PackagedAddons "reinstall"
     Uninstall-Product
     if (Test-Path -LiteralPath $installDirectory) {
         throw "Final uninstall left the application directory behind: $installDirectory"

@@ -28,10 +28,28 @@ wheels into the base installer. Their acquisition remains explicit. The
 portable CPU profile works without a system Python installation. The packaged
 NVIDIA path can install its own isolated Python, CUDA PyTorch, faster-whisper,
 and Community-1 dependencies without a source checkout or separate virtual
-environment. Vulkan and local Gemma retain the boundaries documented in
-[hardware backends](../hardware-backends.md).
+environment. Local reports and transcription have separate runtimes.
 
-For OpenVINO, use **Settings → Setup → Set up OpenVINO Whisper**. This
+For a clean machine without a local report server, choose the local provider
+under **Settings → Analysis & AI**, leave the endpoint empty, and click
+**Set up local reports**. The optional [llama.cpp b9982 Windows x64 release](https://github.com/ggml-org/llama.cpp/releases/tag/b9982)
+downloads 31.4 MiB and installs about 85 MiB in managed storage, plus the
+resumable download cache. Setup verifies the ZIP and only installs the
+server and its pinned CPU/Vulkan libraries. It checks the build without
+starting a listener. Cancel and retry to resume. If files are damaged or
+unexpected libraries are present, the app refuses that copy instead of
+executing it or replacing it. Existing server paths and system installations
+take precedence. Skip setup if you already have a working server.
+
+Use **Check provider** to confirm the server path and **Test model** to
+run a synthetic prompt. The first explicit model test may fetch large
+weights. Setup does not select an engine,
+model, driver, provider or Python environment. A server that starts is not
+proof of GPU offload or model accuracy. This package is for reports and Ask;
+Vulkan speech recognition still requires a separately configured whisper.cpp
+build. See [hardware backends](../hardware-backends.md).
+
+For OpenVINO, use **Settings → Processing → Set up OpenVINO Whisper**. This
 optional add-on for the bundled or managed Windows x64 Python 3.12 installs
 four hash-pinned wheels (about 94 MB to download and 280 MB installed,
 plus the resumable cache). It does not replace Python, CUDA or the selected
@@ -45,7 +63,7 @@ Whisper runtime, not GPU compatibility or recognition accuracy. If the device
 rejects a model at startup or generation the app reports CPU fallback.
 External Python installations should use their own compatible packages.
 
-For CUDA faster-whisper or Community-1, choose **Settings → Setup → Packaged
+For CUDA faster-whisper or Community-1, choose **Settings → Processing → Packaged
 CUDA runtime → Install runtime**. The confirmation discloses the persistent
 storage path, approximately 5.9 GB of installed storage, package sources, and
 licenses. The app verifies its bundled bootstrap, application wheel, and locked

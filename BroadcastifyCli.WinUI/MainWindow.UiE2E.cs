@@ -1348,6 +1348,12 @@ public sealed partial class MainWindow
             AnalysisSettingsScroll,
             AnalysisProviderComboBox,
             AnalysisModelBox);
+        if (WorkerClient.BundledRuntimeAvailable && !WorkerClient.IsPreview &&
+            SelectedComboValue(AnalysisProviderComboBox, "local") == "local" &&
+            string.IsNullOrWhiteSpace(AnalysisEndpointBox.Text))
+        {
+            RequireHorizontalBounds(size.Name, LocalReportsAddonPanel, LocalReportsAddonButton);
+        }
         scrollResults["settings_analysis"] = await ExerciseScrollAsync(
             AnalysisSettingsScroll,
             $"{size.Name}/settings-analysis");

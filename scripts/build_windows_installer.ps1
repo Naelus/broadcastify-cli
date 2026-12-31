@@ -447,6 +447,12 @@ Copy-Item -LiteralPath $cudaRequirementsSource -Destination $packagedCudaRequire
 $packagedOvRequirements = Join-Path $bootstrapRoot "windows-managed-openvino-lock.txt"
 Copy-Item -LiteralPath $ovRequirementsSource -Destination $packagedOvRequirements
 $ovSha256 = (Get-FileHash -LiteralPath $packagedOvRequirements -Algorithm SHA256).Hash.ToLowerInvariant()
+$llamaLock = Join-Path $bootstrapRoot "windows-llama-vulkan-lock.json"
+# The lock hash identifies a persistent installation across CRLF/LF checkouts.
+$llamaText = Get-Content -Raw -LiteralPath (Join-Path $repositoryRoot "installer\windows-llama-vulkan-lock.json")
+[IO.File]::WriteAllText($llamaLock, $llamaText.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+$llamaRelease = Get-Content -Raw -LiteralPath $llamaLock | ConvertFrom-Json
+$llamaLockSha256 = (Get-FileHash -LiteralPath $llamaLock -Algorithm SHA256).Hash.ToLowerInvariant()
 $cudaRequirementsSha256 = (
     Get-FileHash -LiteralPath $packagedCudaRequirements -Algorithm SHA256
 ).Hash
@@ -503,7 +509,20 @@ $managedRuntimeManifest = [ordered]@{
         path = "windows-managed-openvino-lock.txt"
         sha256 = $ovSha256
     }
+    llama_requirements = [ordered]@{
+        path = "windows-llama-vulkan-lock.json"
+        sha256 = $llamaLockSha256
+    }
     profiles = [ordered]@{
+        "llama-vulkan" = [ordered]@{
+            revision = "b$($llamaRelease.build)-win-x64-r1"
+            display_name = "llama.cpp for local reports (Vulkan / CPU)"
+            requirements_artifact = "llama_requirements"
+            estimated_installed_bytes = 88681824
+            packages = @("llama-server b$($llamaRelease.build)")
+            source_urls = @($llamaRelease.url)
+            licenses = @("llama.cpp: MIT. See https://github.com/ggml-org/llama.cpp/tree/b$($llamaRelease.build) for notices.")
+        }
         openvino = [ordered]@{
             revision = "genai-2026.5.1-py312-r1"
             display_name = "OpenVINO Whisper add-on"
@@ -679,7 +698,8 @@ $manifest = [ordered]@{
         app_wheel_sha256 = $appWheelSha256
         cuda_requirements_sha256 = $cudaRequirementsSha256
         openvino_requirements_sha256 = $ovSha256
-        profiles = @("cuda", "openvino")
+        llama_requirements_sha256 = $llamaLockSha256
+        profiles = @("cuda", "openvino", "llama-vulkan")
     }
     runtime_pruning = [ordered]@{
         test_tree_count = $prunableRuntimeTests.Count

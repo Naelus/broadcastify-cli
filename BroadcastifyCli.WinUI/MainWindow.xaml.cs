@@ -2587,6 +2587,10 @@ public sealed partial class MainWindow : Window
         var usesApiKey = provider is "openai-responses" or "openai-compatible";
         var usesCodex = provider == "codex-cli";
         var external = SelectedAnalysisProviderIsExternal();
+        // User settings load before the worker exists on first launch.
+        LocalReportsAddonPanel.Visibility = provider == "local" && WorkerClient.BundledRuntimeAvailable
+            && !WorkerClient.IsPreview && string.IsNullOrWhiteSpace(AnalysisEndpointBox.Text)
+                ? Visibility.Visible : Visibility.Collapsed;
         AnalysisEndpointBox.IsEnabled = !usesCodex;
         AnalysisApiKeyBox.IsEnabled = usesApiKey;
         AnalysisApiKeyEnvironmentBox.IsEnabled = usesApiKey;
@@ -2923,6 +2927,10 @@ public sealed partial class MainWindow : Window
             case "install-managed-openvino-runtime":
                 SettingsTabView.SelectedItem = ProcessingSettingsTab;
                 ManagedRuntimeInstall_Click(OpenVinoAddonButton, e);
+                break;
+            case "install-managed-report-runtime":
+                SettingsTabView.SelectedItem = AnalysisSettingsTab;
+                ManagedRuntimeInstall_Click(LocalReportsAddonButton, e);
                 break;
             default:
                 SettingsTabView.SelectedItem = ProcessingSettingsTab;
@@ -5103,6 +5111,7 @@ public sealed partial class MainWindow : Window
         if (!_worker.HasBundledManagedRuntime)
         {
             OpenVinoAddonButton.IsEnabled = false;
+            LocalReportsAddonButton.IsEnabled = false;
             ManagedRuntimeStateText.Text = "Not packaged";
             ManagedRuntimeDetailText.Text =
                 "Managed setup is available in the installed Windows package.";
@@ -5169,12 +5178,15 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
-        var addon = ReferenceEquals(sender, OpenVinoAddonButton);
+        var reports = ReferenceEquals(sender, LocalReportsAddonButton);
+        var addon = reports || ReferenceEquals(sender, OpenVinoAddonButton);
+        var profile = reports ? "llama-vulkan" : addon ? "openvino" : "cuda";
+        var addonName = reports ? "Local report server" : "OpenVINO add-on";
         ManagedRuntimeStatus? current;
         try
         {
             current = await _worker.GetManagedRuntimeStatusAsync(
-                addon ? "openvino" : "cuda", CancellationToken.None);
+                profile, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -5189,7 +5201,7 @@ public sealed partial class MainWindow : Window
         {
             if (addon)
             {
-                await ShowMessageAsync("OpenVINO add-on installed", current.Message);
+                await ShowMessageAsync($"{addonName} installed", current.Message);
                 return;
             }
             SelectManagedRuntime(current);
@@ -5205,10 +5217,13 @@ public sealed partial class MainWindow : Window
         var confirmation = new ContentDialog
         {
             XamlRoot = ((FrameworkElement)Content).XamlRoot,
-            Title = addon ? $"{action} the OpenVINO add-on?" : $"{action} packaged CUDA runtime?",
+            Title = reports ? $"{action} the local report server?"
+                : addon ? $"{action} the OpenVINO add-on?" : $"{action} packaged CUDA runtime?",
             Content = CreateDialogTextContent(addon
-                ? $"Installs about {current.EstimatedStorage} in {current.StoragePath}, plus the resumable download cache. " +
-                  $"SHA-256 pinned binary wheels from {string.Join(", ", current.SourceUrls)}. {string.Join(" ", current.Licenses)} " +
+                ? (reports ? "Downloads 31.4 MiB for Vulkan / CPU reports. Existing servers take precedence. "
+                           : "Downloads the OpenVINO Whisper wheels. ") +
+                  $"Installs about {current.EstimatedStorage} in {current.StoragePath}, plus the resumable download cache. " +
+                  $"SHA-256 verified files from {string.Join(", ", current.SourceUrls)}. {string.Join(" ", current.Licenses)} " +
                   "No model, driver, engine change or archive request. Cancel to resume later."
                 :
                 $"This explicit setup uses about {current.EstimatedStorage} in "
@@ -5245,9 +5260,17 @@ public sealed partial class MainWindow : Window
             }
             if (addon)
             {
-                StatusText.Text = "OpenVINO add-on installed";
-                await ShowMessageAsync("OpenVINO add-on installed", installed.Message +
-                    " Your current engine is unchanged. The first explicit test may download a model.");
+                if (reports)
+                {
+                    _profileRecoveryAction = null;
+                    _analysisProviderReady = null;
+                    _analysisProviderReadinessMessage = "";
+                    AnalysisProviderStatusText.Text = "Server installed. Check provider to confirm which server will be used.";
+                    UpdateSetupSummary();
+                }
+                StatusText.Text = $"{addonName} installed";
+                await ShowMessageAsync($"{addonName} installed", installed.Message +
+                    " The first explicit test may download a model.");
                 return;
             }
             ApplyManagedRuntimeStatus(installed);
@@ -9009,6 +9032,7 @@ public sealed partial class MainWindow : Window
             && pipelineIdle
             && _worker?.HasBundledManagedRuntime == true;
         OpenVinoAddonButton.IsEnabled = ManagedRuntimeInstallButton.IsEnabled;
+        LocalReportsAddonButton.IsEnabled = ManagedRuntimeInstallButton.IsEnabled;
         SetupAccountActionButton.IsEnabled = interactive;
         SetupTranscriptionActionButton.IsEnabled = interactive && pipelineIdle;
         SetupDiarizationActionButton.IsEnabled = interactive && pipelineIdle;

@@ -99,10 +99,11 @@ def _profile_from_manifest(
     required = (
         "revision",
         "display_name",
-        "python_version",
         "requirements_artifact",
         "packages",
     )
+    if profile_id != "llama-vulkan":
+        required += ("python_version",)
     if any(not profile.get(name) for name in required):
         raise ManagedRuntimeError(
             f"Managed runtime profile {profile_id!r} is incomplete."
@@ -154,7 +155,7 @@ def _runtime_paths(
 ) -> dict[str, Path]:
     key = f"{_safe_name(profile_id)}-{_safe_name(revision)}"
     profiles = _bounded_child(root, root / "profiles")
-    return {
+    paths = {
         "root": root,
         "profiles": profiles,
         "final": _bounded_child(root, profiles / key),
@@ -163,6 +164,12 @@ def _runtime_paths(
         "cache": _bounded_child(root, root / "cache"),
         "lock": _bounded_child(root, root / "install.lock"),
     }
+    if profile_id == "llama-vulkan" and (
+        profiles != root / "profiles" or paths["cache"] != root / "cache"
+        or paths["final"] != profiles / key or paths["partial"] != profiles / f".{key}.partial"
+    ):
+        raise ManagedRuntimeError("The report runtime directories were redirected. Review them before setup.")
+    return paths
 
 
 def _receipt(path: Path) -> dict[str, Any] | None:
@@ -208,9 +215,12 @@ def managed_runtime_status(
     profile = _profile_from_manifest(manifest, profile_id)
     paths = _runtime_paths(runtime_root, profile_id, str(profile["revision"]))
     receipt = _receipt(paths["final"])
+    native = profile_id == "llama-vulkan"
     addon = profile_id == "openvino"
     python_path = paths["final"] / "Scripts" / "python.exe"
     marker = paths["final"] / "openvino_genai" / "__init__.py" if addon else python_path
+    if native:
+        marker = paths["final"] / "llama-server.exe"
     requirements_hash = _expected_artifact_hash(
         manifest, str(profile["requirements_artifact"])
     )
@@ -223,6 +233,9 @@ def managed_runtime_status(
         and marker.is_file()
         and (not addon or receipt.get("packages") == {"whisper": True})
     )
+    if ready and native:
+        lock = _llama_lock(manifest)
+        ready = _verified_llama_files(paths["final"], lock["files"])
     partial = paths["partial"].is_dir()
     estimated = max(0, int(profile.get("estimated_installed_bytes", 0)))
     source_urls = [
@@ -235,7 +248,16 @@ def managed_runtime_status(
         for value in profile.get("licenses", [])
         if str(value).strip()
     ]
-    if ready and addon:
+    if ready and native:
+        message = (
+            "The local report server is verified. Configured and system servers take precedence. "
+            "Test the local provider separately; installation doesn't prove GPU offload."
+        )
+    elif native and paths["final"].exists():
+        raise ManagedRuntimeError(
+            f"The report server failed verification. No files were replaced. Review {paths['final']}."
+        )
+    elif ready and addon:
         message = "OpenVINO is installed alongside your current runtime. Use Test engine to verify the selected device."
     elif ready:
         message = (
@@ -258,7 +280,7 @@ def managed_runtime_status(
         "revision": str(profile["revision"]),
         "ready": ready,
         "partial": partial,
-        "python_path": str(python_path) if ready and not addon else "",
+        "python_path": str(python_path) if ready and not (addon or native) else "",
         "storage_path": str(paths["final"]),
         "cache_path": str(paths["cache"]),
         "estimated_installed_bytes": estimated,
@@ -436,6 +458,99 @@ def _directory_size(path: Path) -> int:
     return total
 
 
+def _llama_lock(manifest: dict[str, Any]) -> dict[str, Any]:
+    path, _ = _artifact_path(manifest, "llama_requirements")
+    lock = json.loads(path.read_text(encoding="utf-8-sig"))
+    files = lock.get("files") or {}
+    build = lock.get("build")
+    url = f"https://github.com/ggml-org/llama.cpp/releases/download/b{build}/llama-b{build}-bin-win-vulkan-x64.zip"
+    if not (
+        type(build) is int and build > 0 and lock.get("url") == url
+        and manifest["profiles"]["llama-vulkan"]["source_urls"] == [url]
+        and 0 < lock["bytes"] < 256 * 1024**2
+        and re.fullmatch("[0-9a-f]{64}", lock["sha256"])
+        and {"llama-server.exe", "llama-server-impl.dll", "ggml-vulkan.dll", "ggml-cpu-x64.dll"} <= files.keys()
+        and all(re.fullmatch(r"llama-server\.exe|[a-z0-9][a-z0-9_.-]*\.dll", name)
+                and re.fullmatch("[0-9a-f]{64}", digest) for name, digest in files.items())
+    ):
+        raise ManagedRuntimeError("Invalid packaged report server lock.")
+    return lock
+
+
+def _verified_llama_files(folder: Path, files: dict[str, str]) -> bool:
+    # ggml dynamically discovers backends. Reject additional DLLs as well as changes.
+    metadata = {"broadcastify-runtime.json", "broadcastify-runtime.json.tmp"}
+    if {p.name for p in folder.iterdir()} - metadata != files.keys():
+        return False
+    for name, digest in files.items():
+        path = folder / name
+        if path.resolve() != path or not path.is_file() or _sha256(path) != digest:
+            return False
+    return True
+
+
+def _install_llama(manifest, paths, progress, runner) -> None:
+    import zipfile
+    from .qwen_asr import _download_verified_asset
+
+    if sys.platform != "win32" or sys.maxsize <= 2**32:
+        raise ManagedRuntimeError("The packaged report server requires Windows x64.")
+    if paths["final"].exists():
+        raise ManagedRuntimeError("An existing report server failed verification. It was not replaced.")
+    lock = _llama_lock(manifest)
+    files = lock["files"]
+    stage = paths["partial"]
+    stage.mkdir(exist_ok=True)
+    cache = paths["cache"] / lock["url"].rsplit("/", 1)[-1]
+    allowed = set(files) | {"broadcastify-runtime.json", "broadcastify-runtime.json.tmp"}
+    for item in (*stage.iterdir(), cache, cache.with_name(cache.name + ".partial")):
+        if (item.resolve() != item or item.is_symlink()
+                or (item.parent == stage and item.name not in allowed)
+                or (item.exists() and (not item.is_file() or item.stat().st_nlink != 1))):
+            raise ManagedRuntimeError("Review unexpected files in the partial report runtime before resuming.")
+    progress(2, "Fetching the pinned llama.cpp release. Cancel to resume later.")
+    archive = _download_verified_asset(
+        url=lock["url"], destination=cache, expected_bytes=lock["bytes"],
+        expected_sha256=lock["sha256"], progress=lambda message: progress(2, message),
+    )
+    progress(3, "Verifying the report server and CPU and Vulkan libraries…")
+    # Extract only the files in the packaged lock, not the other upstream tools.
+    with zipfile.ZipFile(archive) as package:
+        for name, expected in files.items():
+            data = package.read(name)
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ManagedRuntimeError(f"The pinned {name} failed SHA-256 verification.")
+            (stage / name).write_bytes(data)
+    if not _verified_llama_files(stage, files):
+        raise ManagedRuntimeError("The local report server did not verify.")
+    progress(4, "Checking the local server build without loading a model…")
+    lines = runner([str(stage / "llama-server.exe"), "--version"],
+                   environment=os.environ.copy(), on_line=lambda _: None)
+    if not any(line.startswith(f"version: {lock['build']} ") for line in lines):
+        raise ManagedRuntimeError("The installed llama.cpp version did not match the packaged build.")
+    progress(5, "Saving the verified local report runtime…")
+    _write_json_atomic(stage / "broadcastify-runtime.json", {
+        "schema_version": 1, "profile": "llama-vulkan",
+        "revision": manifest["profiles"]["llama-vulkan"]["revision"],
+        "installed_at": _utc_now(), "installed_bytes": _directory_size(stage),
+        "app_version": manifest["app_version"],
+        "requirements_sha256": manifest["llama_requirements"]["sha256"].lower(),
+    })
+    stage.rename(paths["final"])
+
+
+def managed_llama_server() -> str | None:
+    """Fallback only; never acquire files during discovery or change the interpreter."""
+    if sys.platform == "win32" and os.getenv(MANAGED_RUNTIME_MANIFEST_ENV):
+        try:
+            status = managed_runtime_status("llama-vulkan")
+            if status["ready"]:
+                return str(Path(status["storage_path"]) / "llama-server.exe")
+        except (ManagedRuntimeError, OSError, ValueError, KeyError, TypeError):
+            pass  # Old manifests and damaged installations cannot supply an executable.
+    return None
+
+
 def enable_openvino_addon() -> None:
     """Load an explicitly installed add-on without changing the host interpreter."""
     os.environ["OPENVINO_TELEMETRY_OPTOUT"] = "1"
@@ -491,6 +606,11 @@ def install_managed_runtime(
         if current["ready"]:
             current["reused"] = True
             return current
+
+        if profile_id == "llama-vulkan":
+            progress(1, "Checking the packaged report runtime lock…")
+            _install_llama(manifest, paths, progress, runner)
+            return managed_runtime_status(profile_id, root=runtime_root, manifest_path=manifest["_path"])
 
         progress(1, "Verifying packaged bootstrap and application artifacts…")
         uv_path, uv_artifact = _artifact_path(manifest, "uv")
