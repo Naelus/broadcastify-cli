@@ -3,6 +3,7 @@ import hashlib
 from datetime import date, timedelta
 from pathlib import Path
 
+from broadcastify_cli.day_replica import export_day
 from broadcastify_cli.storage import AnalysisStore
 
 
@@ -34,7 +35,7 @@ def make_transcript(path: Path) -> None:
 
 
 def test_library_index_coverage_does_not_rescan_all_embeddings_for_each_day(tmp_path: Path) -> None:
-    """Polling a retained library must not do days × total-embeddings work."""
+    """Neither polling nor backing up a library should scan all vectors per day."""
     transcript, audio = tmp_path / "transcript.json", tmp_path / "audio.mp3"
     audio.write_bytes(b"retained audio")
     transcript.write_text(json.dumps({"segments": [
@@ -43,7 +44,9 @@ def test_library_index_coverage_does_not_rescan_all_embeddings_for_each_day(tmp_
     ]}), encoding="utf-8")
     with AnalysisStore(tmp_path / "analysis.sqlite3") as store:
         for offset in range(120):
-            store.import_transcript("90001", date(2026, 1, 1) + timedelta(days=offset), transcript, audio)
+            day = date(2026, 1, 1) + timedelta(days=offset)
+            saved = store.import_transcript("90001", day, transcript, audio)
+            store.save_daily_summary(saved.day_id, "Update", [], "offline", "v1", saved.transcript_sha256)
         store.save_embeddings("passage", [
             (row["id"], hashlib.sha256(f"passage: {row['text']}".encode()).hexdigest(), 1, b"\0" * 4)
             for row in store.passages_missing_embeddings("coverage-model")
@@ -58,6 +61,9 @@ def test_library_index_coverage_does_not_rescan_all_embeddings_for_each_day(tmp_
         store.connection.set_progress_handler(budget, 1000)
         try:
             days = store.list_days(embedding_model="coverage-model")
+            for row in days:
+                result = export_day(store, row["feed_id"], date.fromisoformat(row["archive_date"]))
+                assert result and [v[0] for v in result["vectors"]] == list(range(8))
         finally:
             store.connection.set_progress_handler(None, 0)
         assert len(days) == 120

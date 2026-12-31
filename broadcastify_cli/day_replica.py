@@ -37,12 +37,15 @@ def export_day(store: AnalysisStore, feed: str, day: date) -> dict[str, Any] | N
             "FROM analysis_window_checkpoints WHERE day_id=? AND transcript_sha256=?",
             (key, source["transcript_sha256"]),
         )]
+        # Start with this day's passages, not every embedding in the archive.
+        # Preserve the previous embedding-key order in the hashed receipt.
         vectors = [
             [row["passage_index"], row["model"], row["text_sha256"], row["dimensions"],
              base64.b64encode(row["vector"]).decode("ascii")]
             for row in connection.execute(
-                "SELECT p.passage_index,e.* FROM passages p JOIN embeddings e ON "
-                "e.entity_type='passage' AND e.entity_id=p.id WHERE p.day_id=?", (key,)
+                "SELECT p.passage_index,e.* FROM passages p CROSS JOIN embeddings e ON "
+                "e.entity_type='passage' AND e.entity_id=p.id WHERE p.day_id=? "
+                "ORDER BY p.id,e.model", (key,)
             )
         ]
         return {
