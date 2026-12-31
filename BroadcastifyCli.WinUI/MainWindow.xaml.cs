@@ -7206,7 +7206,7 @@ public sealed partial class MainWindow : Window
         if (report.EvidenceUpdatePending && report.IndexedAnalysisAvailable)
         {
             PlaybackStatusText.Text =
-                "This brief uses the indexed transcript; newer audio is being processed. Chat and transcript search remain available.";
+                "A transcript refresh is pending. This brief, chat and search still use the last indexed transcript.";
             SummaryText.Text = report.Summary;
         }
         else if (report.AnalysisUpdateRequired)

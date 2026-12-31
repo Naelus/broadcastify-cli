@@ -2347,6 +2347,31 @@ def _local_day_state(
     return day_state
 
 
+def _follower_day(master: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+    """A Windows processing delay isn't evidence of a transfer in progress."""
+    if master.get("source_unavailable"):
+        copy = "No archive available to copy"
+    elif master.get("awaiting_source"):
+        copy = "Waiting for source audio"
+    elif master.get("evidence_update_pending"):
+        copy = "Windows refresh pending"
+        if local.get("has_searchable_transcript"):
+            copy = "Transcript indexed on NAS; Windows refresh pending"
+    elif local.get("has_transcript"):
+        copy = "Transcript available on NAS"
+    elif master.get("has_transcript"):
+        copy = "Windows transcript available; NAS copy pending"
+    else:
+        copy = "Waiting for Windows transcription"
+    return {
+        **master,
+        "storage_bytes": local.get("storage_bytes", 0),
+        "working_storage_bytes": local.get("working_storage_bytes", 0),
+        "copy_state": copy,
+        "result_owner": "Windows master",
+    }
+
+
 def _day_payload(state: WebAppState, feed_id: str, archive_date: date) -> dict[str, Any]:
     day_state = _local_day_state(state, feed_id, archive_date)
     summary = ""
@@ -3068,11 +3093,7 @@ def create_server(
                     merged = []
                     for progress in authoritative_library.get("progress") or []:
                         local = local_days.pop((progress["feed_id"],progress["archive_date"]),{})
-                        merged.append({**local,**progress,
-                            "storage_bytes":local.get("storage_bytes",0),
-                            "working_storage_bytes":local.get("working_storage_bytes",0),
-                            "copy_state":"Local transcript available" if local.get("has_transcript") else "NAS copy syncing",
-                            "result_owner":"Windows master"})
+                        merged.append({**local, **_follower_day(progress, local)})
                     library["days"] = sorted(merged+list(local_days.values()),key=lambda d:(d["archive_date"],d["feed_id"]),reverse=True)
                 self._json(
                     HTTPStatus.OK,
@@ -3173,9 +3194,10 @@ def create_server(
                     try:
                         local = _local_day_state(state, feed_id, archive_date)
                     except WebRequestError:
-                        local = None
-                    value["copy_state"] = "Local transcript available" if local and local.get("has_transcript") else "NAS copy syncing"
-                    value["result_owner"] = "Windows master"
+                        local = {}
+                    value["state"] = _follower_day(value["state"], local)
+                    value["copy_state"] = value["state"]["copy_state"]
+                    value["result_owner"] = value["state"]["result_owner"]
                 else:
                     value = _day_payload(state, feed_id, archive_date)
                 self._json(HTTPStatus.OK, value)

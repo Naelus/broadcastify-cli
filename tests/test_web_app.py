@@ -1402,7 +1402,7 @@ def test_follower_web_relays_selected_feed_work_and_saved_intent_to_windows_mast
         assert bootstrap["runtime"]["lan_sync"]["remote_master_connected"] is True
         assert len(bootstrap["days"]) == 1
         assert bootstrap["days"][0]["result_owner"] == "Windows master"
-        assert bootstrap["days"][0]["copy_state"] == "NAS copy syncing"
+        assert bootstrap["days"][0]["copy_state"] == "Waiting for Windows transcription"
         # Only safe, fresh Windows events reach a browser on the follower.
         from datetime import timezone
         stamp = datetime.now(timezone.utc).isoformat()

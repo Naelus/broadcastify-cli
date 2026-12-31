@@ -952,17 +952,12 @@ function dayNeedsWork(day) {
   return day.source_check_due || (!day.is_complete && !day.source_unavailable && !day.awaiting_source);
 }
 
-function masterDayProgress(day) {
-  return state.bootstrap.authoritative_progress?.find(value => value.feed_id === day.feed_id && value.archive_date === day.archive_date);
-}
-
 function filteredDays() {
   const search = byId("librarySearch").value.trim().toLowerCase();
   const filter = byId("libraryFilter").value;
   return state.bootstrap.days.filter((day) => {
     const matchesSearch = !search || `${day.feed_name} ${day.feed_id} ${day.archive_date} ${day.status}`.toLowerCase().includes(search);
-    const progress = masterDayProgress(day) || day;
-    const matchesFilter = filter === "all" || (filter === "complete" ? progress.is_complete : dayNeedsWork(progress));
+    const matchesFilter = filter === "all" || (filter === "complete" ? day.is_complete : dayNeedsWork(day));
     return matchesSearch && matchesFilter;
   });
 }
@@ -974,13 +969,14 @@ function renderLibrary() {
     return;
   }
   byId("dayList").innerHTML = days.map((day) => {
-    const master = masterDayProgress(day);
-    const progress = master || day;
+    // Bootstrap already joins Windows progress to local storage by feed and day.
+    const next = day.copy_state && day.is_complete ? day.copy_state : `Next: ${day.next_step}`;
     const selected = state.selectedDay && state.selectedDay.feed_id === day.feed_id && state.selectedDay.archive_date === day.archive_date;
     return `<button class="day-row${selected ? " selected" : ""}" role="option" aria-selected="${selected}" data-feed-id="${html(day.feed_id)}" data-date="${html(day.archive_date)}">
-      <strong>${html(day.feed_name)}</strong><span class="status-chip${progress.is_complete ? " ready" : ""}">${master ? "Master: " : ""}${html(progress.status)}</span>
+      <strong>${html(day.feed_name)}</strong><span class="status-chip${day.is_complete ? " ready" : ""}">${day.copy_state ? "Windows: " : ""}${html(day.status)}</span>
       <span class="date">${html(day.archive_date)} · ${dayStorage(day)}</span>
-      <span class="next">${html(progress.pipeline_percent)}% · Next: ${html(progress.next_step)}</span>
+      <span class="next">${html(day.pipeline_percent)}% · ${html(next)}</span>
+      ${day.copy_state && !day.is_complete ? `<span class="next">${html(day.copy_state)}</span>` : ""}
     </button>`;
   }).join("");
 }
@@ -1099,7 +1095,8 @@ function stageCards(day) {
       ? "update required"
       : "not ready";
   const stages = [
-    [Boolean(day.raw_file_count || day.has_combined), "Archive audio", day.raw_file_count ? `${day.raw_file_count} source blocks` : "retained audio"],
+    [Boolean(day.raw_file_count || day.has_combined || day.has_stale_combined), "Archive audio",
+      day.raw_file_count ? `${day.raw_file_count} source blocks` : day.has_combined || day.has_stale_combined ? "retained audio" : "no retained audio"],
     [day.has_combined, "Combine", day.has_combined ? "continuous timeline" : "not ready"],
     [
       day.has_transcript,
@@ -1130,18 +1127,17 @@ function renderDayDetail(activeTab = "incidents") {
   const detail = state.selectedDayDetail;
   if (!detail) return;
   const day = detail.state;
-  const master = masterDayProgress(day);
   const primaryLabel = day.primary_action === "open_review" ? "Review evidence" : day.next_step;
   const actionDisabled = day.primary_action === "none" ? "disabled" : "";
   byId("dayDetail").innerHTML = `
     <div class="detail-head"><div><h2>${html(day.feed_name)}</h2><p>Feed ${html(day.feed_id)} · ${html(day.archive_date)} · ${dayStorage(day)}</p></div>
       <div class="button-row">${day.speaker_upgrade_available ? '<button class="button secondary" data-action="upgrade-speakers" title="Replace fast preview labels with Community-1 without repeating transcription.">Improve speakers</button>' : ""}
       <button class="button ${day.is_complete ? "secondary" : "primary"}" data-action="primary-day" ${actionDisabled}>${html(primaryLabel)}</button></div></div>
-    <div class="notice ${day.is_complete ? "success" : day.needs_network || day.has_stale_combined || day.has_stale_transcript || day.has_stale_analysis ? "warning" : "success"}"><strong>${html(day.status)}</strong><span>${html(day.status_detail)}. Next: ${html(day.next_step)}.</span></div>
-    ${master ? `<div class="notice success"><strong>Windows master: ${html(master.status)}</strong><span>Next: ${html(master.next_step)}. ${html(detail.copy_state || "Results available from Windows")}. These are saved master results; opening them does not rerun processing.</span></div>` : ""}
+    <div class="notice ${day.is_complete ? "success" : day.needs_network || day.has_stale_combined || day.has_stale_transcript || day.has_stale_analysis ? "warning" : "success"}"><strong>${detail.copy_state ? "Windows: " : ""}${html(day.status)}</strong><span>${html(day.status_detail)}. Next: ${html(day.next_step)}.</span></div>
+    ${detail.copy_state ? `<div class="notice"><strong>NAS storage</strong><span>${html(detail.copy_state)}. Opening saved Windows results does not rerun processing.</span></div>` : ""}
     <div class="pipeline">${stageCards(day)}</div>
     ${detail.audio_url ? `<div class="audio-block"><audio id="dayAudio" controls preload="metadata" src="${html(detail.audio_url)}"></audio><small>Retained continuous recording. Incident play buttons jump to the cited time without contacting Broadcastify.</small></div>` : ""}
-    ${day.evidence_update_pending ? '<div class="notice warning"><strong>New audio is being processed</strong><span>Chat and transcript search use the last indexed transcript. Newer activity will appear after processing finishes; clips pause while the recording is updated.</span></div>' : ""}
+    ${day.evidence_update_pending ? '<div class="notice warning"><strong>Transcript refresh pending</strong><span>Chat and search use the last indexed transcript. Newer activity and playback will be available after the refresh.</span></div>' : ""}
     ${day.has_stale_analysis && !day.has_searchable_analysis ? '<div class="notice warning"><strong>Analysis update required</strong><span>Older incident claims are hidden. Finish this day to apply the current evidence rules using the retained transcript—no archive download is needed.</span></div>' : detail.summary ? `<div class="notice success"><strong>Daily brief</strong><span>${html(detail.summary)}</span></div>` : ""}
     <div class="detail-tabs"><button class="detail-tab${activeTab === "incidents" ? " active" : ""}" data-detail-tab="incidents">Incidents (${detail.incidents.length})</button><button class="detail-tab${activeTab === "transcript" ? " active" : ""}" data-detail-tab="transcript">Transcript (${day.indexed_segment_count || day.segment_count || state.transcript.total || 0})</button></div>
     <div class="detail-panel" id="detailPanel">${activeTab === "incidents" ? incidentMarkup(detail.incidents) : transcriptMarkup()}</div>`;

@@ -3893,7 +3893,7 @@ class RangeQuestionAnswerer:
             )
         if coverage_value.get("evidence_update_dates"):
             limitations.append(
-                "Answers use the last indexed transcript while newer evidence is being processed for "
+                "Answers use the last indexed transcript. A refresh is pending for "
                 + _coverage_ranges_text(coverage_value, "evidence_update_ranges", "evidence_update_dates")
                 + "; newer activity may be missing."
             )

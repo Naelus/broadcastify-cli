@@ -151,8 +151,11 @@ def test_nas_reads_finished_master_evidence_and_rediscoverable_queue(tmp_path: P
         client.headers["X-Radio-Archive-Token"] = re.search(r'name="app-token" content="([^"]+)"',page.text).group(1)
         bootstrap = client.get(base+"/api/bootstrap",timeout=5).json()
         assert bootstrap["days"][0]["is_complete"]
-        assert bootstrap["days"][0]["copy_state"] == "NAS copy syncing"
+        assert bootstrap["days"][0]["copy_state"] == "Windows transcript available; NAS copy pending"
         detail = client.get(base+"/api/day?feed_id=90001&date=2026-07-12",timeout=5).json()
+        assert detail["copy_state"] == bootstrap["days"][0]["copy_state"]
+        assert detail["state"]["storage_bytes"] == 0  # streamed from Windows, not retained on NAS
+        assert json.dumps(str(root))[1:-1] not in json.dumps(detail)
         assert detail["state"]["is_complete"] and detail["summary"] and detail["incidents"][0]["quote"]
         transcript = client.get(base+"/api/transcript?feed_id=90001&date=2026-07-12&q=Main",timeout=5).json()
         assert transcript["total"] == 1 and "Main" in transcript["segments"][0]["text"]
@@ -218,6 +221,22 @@ def test_nas_reads_finished_master_evidence_and_rediscoverable_queue(tmp_path: P
         assert manager.get(unfinished["id"])["scope_progress"]["ready_days"] == 1
         assert client.get(base+"/api/day?feed_id=90001&date=2026-07-12", timeout=5).json()["state"]["is_complete"]
         assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in retained.items())
+        # A newer raw block on both hosts is a Windows refresh, not a lost NAS copy.
+        nas = tmp_path / "nas"
+        other_audio = _retained_analyzed_day(nas, nas / "broadcastify-analysis.sqlite3",
+            "90001", date(2026, 7, 12), location="Main Street", start_seconds=10)
+        for path in (audio, other_audio):
+            (path.parent / "202607120030-2-90001.mp3").write_bytes(b"new block")
+        gap = root / "90001" / "20260711"
+        gap.mkdir()
+        assert remember_complete_archive_day(gap, "90001", date(2026, 7, 11), [])
+        days = {d["archive_date"]: d for d in client.get(base+"/api/bootstrap",timeout=5).json()["days"]}
+        assert days["2026-07-11"]["copy_state"] == "No archive available to copy"
+        assert days["2026-07-12"]["copy_state"] == "Transcript indexed on NAS; Windows refresh pending"
+        detail = client.get(base+"/api/day?feed_id=90001&date=2026-07-12",timeout=5).json()
+        assert detail["copy_state"] == days["2026-07-12"]["copy_state"]
+        assert detail["state"]["storage_bytes"] == days["2026-07-12"]["storage_bytes"] > 0
+        assert detail["incidents"][0]["quote"] and not detail["audio_url"]
     finally:
         release.set()
         client.close()

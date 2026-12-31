@@ -293,6 +293,9 @@ def create_lan_node_server(
                 day = _date_value(str((query.get("date") or [""])[0]))
                 if kind == "day":
                     value = _day_payload(library, feed, day)
+                    # The browser plays a ranged URL, never a Windows path.
+                    for field in ("day_directory", "combined_path", "transcript_path", "manifest_path"):
+                        value["state"].pop(field, None)
                 elif kind == "archive":
                     from .day_replica import export_day, revision_bytes
                     primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
@@ -366,6 +369,8 @@ def create_lan_node_server(
                             "pipeline_percent", "is_complete", "source_check_due",
                             "source_unavailable", "awaiting_source", "feed_name", "status_detail",
                             "primary_action", "raw_file_count", "has_combined", "has_transcript",
+                            "has_stale_combined", "has_stale_transcript", "has_stale_analysis",
+                            "automatic_processing_not_before",
                             "has_diarization", "has_analysis", "has_search_index", "has_imported_transcript",
                             "has_searchable_transcript", "has_searchable_analysis", "segment_count", "incident_count",
                             "needs_network", "needs_local_processing", "evidence_update_pending",

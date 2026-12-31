@@ -107,7 +107,12 @@ so an unavailable companion cannot silently create competing unobserved work.
 NAS day details, cited incidents, transcript search and audio playback read
 saved master results through the authenticated LAN channel. Completed Windows
 analysis therefore appears complete on NAS before its local copy finishes.
-The local transcript/copy indicator describes storage, not model processing.
+The Library list and day detail show NAS storage separately from Windows
+progress. A day with no published audio has no transcript to copy. New
+blocks can leave an earlier transcript searchable on the NAS while Windows
+waits to update it. Neither state indicates an active transfer. The storage
+figures count local files only, even when playing saved results from Windows.
+Use the storage check for verification of the exact revision.
 Opening or refreshing review does not launch analysis. If Windows is offline,
 the UI reports the lost connection and treats displayed job data as stale.
 

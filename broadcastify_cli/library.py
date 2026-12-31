@@ -867,8 +867,8 @@ def build_archive_question_coverage(
         )
     if evidence_update_dates:
         summary += (
-            " Search uses the last indexed transcript while newer audio or transcripts "
-            "are being processed for " + describe_archive_date_ranges(evidence_update_dates)
+            " Search uses the last indexed transcript. A refresh is pending for "
+            + describe_archive_date_ranges(evidence_update_dates)
             + "; answers may omit newer activity."
         )
     return {
@@ -1441,8 +1441,8 @@ def _state_for_day(
         action = "continue_local"
         status = "Transcript update required"
         status_detail = (
-            "Combined audio changed; the indexed transcript remains searchable "
-            "while local processing updates it"
+            "Combined audio changed; the last indexed transcript remains searchable until the refresh finishes"
+            if has_searchable_transcript else "Combined audio changed; a new transcript is needed"
         )
     elif not has_transcript:
         next_step = "Transcribe locally"
