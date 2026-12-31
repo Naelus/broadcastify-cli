@@ -103,6 +103,25 @@ was needed. This verifies selected-file recovery with a surviving index
 and timeline, **not** restoration after a total loss of both. See the
 [recovery rules](../reference/storage-and-resume.md#archive-care).
 
+### Rebuilding an empty index (0.4.125)
+
+The installed Windows runtime fetched the combined audio, manifest, JSON
+and text from NAS storage for two archived days, one per timeline version
+(eight files, 199,082,050 bytes). All file hashes matched the Windows
+originals. The portable analysis records came from a read-only export on
+Windows. Their SHA-256 digests matched the NAS acknowledgments for the
+latest published revisions. This **did not** read the NAS copy of the
+analysis records directly or simulate loss of both machines.
+
+In a blank, isolated database the import recovered both briefs, 38 reports
+with their citations, 139 passages, 14 analysis checkpoints and 139
+embeddings. Search returned matching text on each day. Passage text and
+times, report content and notable incident references matched the originals
+after local ID changes. Replaying the saved records did not duplicate
+days or reports. An intentionally mismatched recording digest was rejected
+and both earlier revisions still verified. SQLite integrity and foreign-key
+checks passed. No model inference or provider request was needed.
+
 ## UI and service validation
 
 The native Windows shell has been exercised at its 1240×900 reference size.

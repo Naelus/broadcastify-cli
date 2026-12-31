@@ -75,6 +75,63 @@ and a tone. These are regression controls, not an independent false-positive
 rate. Changing noise can still be decoded, and unusually steady speech
 can be rejected. Never promote a preview to a verified quotation.
 
+## Windows Turbo baseline for NAS placement
+
+We replayed retained MP3s with the production Turbo weights, batch size 8, English,
+beam 5, VAD and word timestamps in faster-whisper 1.2.1 /
+CTranslate2 4.8.1. We reused saved speaker boundaries and ran the app's missed-turn
+replay. No fresh speaker inference, network acquisition, incident generation
+or reindexing is included. The measurements are not end-to-end throughput.
+
+The first run centered 28 short windows (2,254 seconds) around the screened
+phrases, with a five-second scoring margin. Windows CUDA FP16 reproduced
+only 24/37 cues in that context despite using the same weights. A cut-down
+window is not equivalent to a full scheduled pass. The second trial uses
+the **actual last two incremental jobs** from the mixed and dense recordings,
+with their original resume points and 30 s of context each. The jobs cover
+1,908.68 and 3,699.82 seconds including that context. Neither contains a
+screened critical phrase. They test sustained speed and ordinary detail,
+not recovery of the 37 cues.
+
+When the original clips were replayed on the 3090, the 28 short windows
+took 13.99 seconds of warm recognition and replay after decoding. The two
+full refreshes took 5.95 and 13.27 seconds, **including** decoding (19.22 s
+total), plus a one-time 1.48 s model load. The board counter advanced by
+1.18 Wh for those two jobs. This includes other GPU activity, excludes
+the rest of the PC and cannot establish savings against a NAS without
+comparable wall measurements.
+
+The stored busier job predates the loop guard. Five exact rapid cycles
+account for 147 of its 1,646 saved words. Current Windows replays agreed
+with 1,515/1,645 tokenizable reference words by the raw midpoint metric.
+Excluding those five saved loops only for a **separate** diagnostic,
+1,497/1,498 remaining words matched within one second; 1,486/1,499
+including punctuation matched the exact text and both endpoints to 10 ms.
+The original recording and transcript were not changed. A replayed word
+not found in the original remains unverified.
+
+This is the Windows baseline only. Comparing NAS CPU precision modes
+requires the same audio, saved boundaries, resume points and decoder
+settings. The Qwen timings above are not that comparison.
+
+### New questions over older results
+
+The historical check is read-only. In a retained sample of 21,181 reports,
+297 cited at least one exact rapid cycle. Among those, 196 met the current
+claim-support check before removing the repeated lines; 194 still did
+afterwards. **Two** lost support specifically in this comparison; the other
+101 had already fallen short. This is not a determination of truth. The
+0.4.125 question path checks reports that cite loops, not a retroactive
+audit of every historical claim. It uses the remaining citations' times.
+Only one affected report had no remaining quote. The saved reports
+themselves and the local report-count command are unchanged.
+
+In a deliberately repetition-heavy sample of 200 retrieved passages, 118
+required filtering. Of these, 113 retained other lines; only
+five had no text left. The read-time pass took about 16 ms on Windows,
+excluding search, generation and display. This is not a prevalence estimate.
+See [daily review behavior](../features/library-and-review.md#suspected-transcription-loops).
+
 ## Speaker preview on Windows
 
 We took one speech-rich five-minute excerpt from each of two recordings
