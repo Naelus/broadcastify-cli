@@ -135,3 +135,21 @@ restart. Owned-process shutdown is checked with a real child/grandchild and a
 retained checkpoint. These checks use temporary data and no provider requests
 or live models. Native build/UI and installed two-machine verification remain
 release gates; offline success does not establish real-world processing speed.
+
+### Installed queue refresh check (0.4.128)
+
+On a retained 490-row library, the previous Windows endpoint returned
+432,439 bytes in 3.42 s for a status request. The new endpoint returned
+1,201 bytes (99.7% smaller). The first scan after restart still took
+3.48 s. Two subsequent reads took 0.34 and 0.33 s. All workflow fields
+except the observation time matched the full response. These are local
+HTTP measurements, not timings for opening the Library or processing audio.
+
+An isolated follower from the installed package, with an empty library
+and no scheduler, returned the same counts in 0.41 and 0.44 s. It reported
+unavailable status on disconnect and recovered the Windows counts on
+reconnect. A separate check of the page's refresh functions reproduced
+the old count reverting on a Jobs update and verified that a late poll
+could no longer overwrite a newer Library view. An older 0.4.124 follower
+still returned matching 30-day reports through the new master, but needs
+an update to request the smaller responses.
