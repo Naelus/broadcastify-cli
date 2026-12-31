@@ -74,6 +74,11 @@ Qwen3-ASR preserved the core event across the retained clip set near 0.08 RTF
 and processed five minutes in 7.128 seconds on AMD/Linux, but critical-word drift
 and missing token timing keep it opt-in.
 
+The [full-day speech study](speech-placement.md) covers sparse, mixed and
+busy recordings, evidence retention, critical-phrase disagreements and
+noise controls on the two packaged runtimes. It separates speech timing
+from incident-model quality and human speaker scoring.
+
 VibeVoice-ASR directly emitted speaker/timestamp/content records and preserved
 several retained events, but used roughly 16 GiB GPU memory and also changed an
 address, omitted a disposition, merged speakers, and hallucinated short noise.

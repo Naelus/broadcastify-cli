@@ -1,0 +1,152 @@
+# Retained speech checks
+
+**Decision:** keep faster-whisper Turbo with word timestamps and Community-1
+for the evidence pipeline. The scheduler stays on Windows. Keep optional
+previews clearly labelled and don't rewrite past transcripts on upgrade.
+These are speech tests, not a comparison of report writers.
+
+## Qwen3-ASR over full days
+
+A read-only Linux worker transcribed three complete, previously downloaded
+recordings. Each recording and saved transcript matched its indexed SHA-256
+digest and the same content-based timeline. The reference is the saved Turbo
+transcript and its Community-1 labels, **not** a human transcript. No text,
+audio, speaker identities, filenames or source dates are included here.
+
+The benchmark used the pre-filter Qwen3-ASR 0.6B INT8 adapter, sherpa-onnx
+1.13.8 and three CPU threads on the NAS. It reused the recorded speaker
+bounds, including false positives. Elapsed time covers decoding the recording
+and recognizing all eligible regions. It excludes model loading, speaker
+inference, scoring and incident generation. Memory is the process high-water
+mark in a single run. Other work continued on the host. RTF is elapsed time
+divided by recording duration, **including silence**. A fast result here
+doesn't imply a similar speedup for the entire pipeline.
+
+| Traffic | Audio h | Turns | Wall min | RTF | Peak MiB | Evidence ≥50% | Cues found |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sparse | 23.89 | 2391 | 18.15 | 0.0127 | 1935 | 16/26 | 2/3 |
+| mixed | 24.27 | 3535 | 27.57 | 0.0189 | 2174 | 47/51 | 7/10 |
+| dense | 24.52 | 5652 | 42.69 | 0.0290 | 2484 | 62/75 | 13/24 |
+
+Total: 72.7 h of recordings in 88.4 min (49.3× real time). Matching uses
+case-folded words, digit normalization, common road abbreviations and local
+time windows. It measures agreement with saved evidence, not WER or recall
+against the actual radio traffic.
+
+- **Saved evidence:** 152 of 154 incidents had at least three non-filler
+  tokens supported by the saved transcript. 125/152 (82.2%) retained at least half
+  of those tokens in Qwen within 1.5 seconds of the citations. 26/152 (17.1%)
+  retained at least 80%. This does not test whether a new report would be
+  extracted correctly.
+- **High-consequence phrases:** 22/37 (59.5%) reference cues also appeared
+  within five seconds in Qwen. 21 of 45 Qwen cues had no matching phrase
+  in that reference window. Local negation checks flagged 0 differences
+  among matches. The screen includes weapon, injury, medical, fire and
+  outcome terms. A disagreement is a reason to listen, not a finding that
+  either transcript is true.
+- **Speech coverage:** 5,120 of 45,641 timed reference words had no nonempty
+  Qwen region at their midpoint. 3,015/5,972 (50.5%) reference segments and
+  1,417/3,658 (38.7%) segments no longer than two seconds retained at least
+  half their non-filler tokens within one second.
+- **Details within two seconds:** 1,527/5,132 (29.8%) two-to-six-digit sequences,
+  150/242 (62.0%) street-name anchors and 3,731/6,287 (59.3%) mid-segment
+  capitalized tokens matched. The last two are lexical proxies; they do
+  not establish an address, identity or code meaning.
+
+Qwen reports source intervals only. A matching word somewhere in a
+speaker turn does not establish its position or validate a quote.
+
+### Silent and steady signals
+
+The old decoder emitted words on 23/24 non-speech controls when handed
+speaker turns. A second speech detector discarded 37 saved word midpoints
+across the three days, so we rejected that approach. The narrower energy
+variation check in 0.4.123 excluded 33 turns (32.2 s) out of 11,578. None
+overlapped a saved word, and none contained the midpoint of a cited segment
+or a screened critical phrase. Replaying those 33 through the old adapter
+produced 33 nonempty results. Absence of a reference word isn't proof of
+silence.
+
+On Windows (sherpa 1.13.4) and NAS (1.13.8) release 0.4.124, the same
+36 synthetic controls produced **zero words** with both supplied turn
+boundaries and Silero detection, in WAV and MP3. Six lengths covered
+silence, radio-band noise, two degrees of low-pass filtering, quiet noise
+and a tone. These are regression controls, not an independent false-positive
+rate. Changing noise can still be decoded, and unusually steady speech
+can be rejected. Never promote a preview to a verified quotation.
+
+## Speaker preview on Windows
+
+We took one speech-rich five-minute excerpt from each of two recordings
+at opposite ends of a six-recording sample by word count. We verified the
+source hashes and prepared 16 kHz mono PCM once. The comparator is the
+overlapping part of each saved Community-1 result, not a fresh five-minute
+run; it has different context. No one has labeled these clips by hand.
+
+The installed preview (0.4.124, sherpa-onnx 1.13.4) and the
+[upstream Windows CUDA build](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.8)
+used the same checked pyannote segmentation 3.0 INT8 and NeMo TitaNet Small
+files, three CPU threads, clustering threshold 0.95 and minimum on/off
+durations 0.3/0.5 s. The comparison of providers uses **the same** 1.13.8
+executable in fresh processes. The installed-preview times below are load
+plus processing and include its audio adapter; compare providers using
+the CLI rows only. CLI wall times include startup and teardown. Memory
+is sampled process peak working set, not video memory. Wh is the total
+NVIDIA board counter change during each run, including background load.
+It excludes CPU and the rest of the machine. These single observations
+are not whole-system energy estimates.
+
+| Excerpt | Preview | Time s | MiB | Board Wh | Clusters saved/test | Words covered | Miss / extra / confused s | Onset p50/p90 s |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| sparse | installed CPU | 8.01 | – | – | 3/3 | 68/75 | 5.52 / 1.71 / 27.12 | 0.027/2.873 |
+| sparse | CLI CPU | 8.70 | 225 | 0.131 | 3/2 | 68/75 | 5.51 / 1.52 / 18.00 | 0.025/2.873 |
+| sparse | CLI CUDA | 16.02 | 857 | 0.542 | 3/2 | 68/75 | 5.34 / 1.56 / 29.64 | 0.027/1.759 |
+| dense | installed CPU | 9.23 | – | – | 6/5 | 118/125 | 4.92 / 8.79 / 34.81 | 0.765/4.221 |
+| dense | CLI CPU | 9.94 | 311 | 0.149 | 6/4 | 118/125 | 4.93 / 8.80 / 40.92 | 0.764/4.220 |
+| dense | CLI CUDA | 12.74 | 867 | 0.426 | 6/4 | 118/125 | 4.77 / 7.96 / 47.52 | 0.747/4.231 |
+
+The speech columns compare 10 ms frames, without a collar. Miss and
+extra count differences in the number of active labels. Confusion is
+the remaining unmatched speaker time after an optimal one-to-one mapping
+by overlap for each clip. Word coverage means **any** predicted speech at
+a saved word's midpoint. Onset errors use the nearest predicted start
+to each saved start, not a one-to-one boundary assignment. Neither saved
+excerpt had overlapping labels. No result here establishes overlap quality
+or persistent identity.
+
+**Decision: don't add a CUDA dependency for this preview.** For the
+same two clips, CLI CPU took 18.64 s in total versus 28.76 s with CUDA
+(54% longer) on an RTX 3090. In a separate 35 s profile, ONNX Runtime
+recorded both GPU and CPU work: segmentation dispatched 1,378 CUDA and
+520 CPU non-copy operations plus 702 copies. Embedding dispatched 6,562
+CUDA and 646 CPU operations. These counts confirm execution, not time
+shares or a cause for the slowdown. No claim about warm full-day GPU
+performance or the separate Community-1 engine follows from this.
+
+The CPU and CUDA runs covered the same number of reference words but
+disagreed on 26.19 and 40.13 speaker-seconds even after optimal mapping
+**to each other**. Both also disagreed with the saved labels. Treat
+preview clusters as chunk-local navigation aids, not a basis for assigning
+quotes or identifying people. Keep the production speaker pass on
+Community-1, including when delegated to a storage host.
+
+### What is still needed for a human score
+
+Human labels are a separate gate, not a relabeling of either model's output.
+Before listening, select held-out intervals spanning quiet traffic, short
+acknowledgements, overlapping talkers, interference and long gaps. Include
+intervals with no predicted speech. Keep clips and timing files local; a
+voice recording is not anonymous just because a filename is.
+
+Have a reviewer mark speech starts and ends in seconds from each clip's
+start without seeing predictions. Use anonymous, clip-local labels, mark
+simultaneous talkers on separate tracks, and adjudicate uncertain passages
+before scoring. Reserve a final group that wasn't used for tuning. Run both
+engines on the same PCM. Keep the scored interval explicit so extra speech
+in silent gaps is counted. Report missed, extra and confused speaker time
+separately, speaker counts and onset errors, plus DER and JER with zero
+collar and overlap included. The reference environment already has
+`pyannote.metrics.diarization` (DiarizationErrorRate and JaccardErrorRate).
+Keep fully silent controls in a separate false-speech total; dividing by
+zero reference speech is not an accuracy measurement. Never map an anonymous
+cluster to a real identity or match across processing chunks.

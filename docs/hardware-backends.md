@@ -160,6 +160,10 @@ Mistral's current Voxtral line splits the answer differently. [Voxtral Mini 4B R
 
 ## Managed Qwen3-ASR CPU preview
 
+See [measured speech placement](validation/speech-placement.md) for the
+complete-day study, the noise regression and the limits of comparisons
+against saved transcripts. This profile still has no token-level timing.
+
 Install the optional runtime without changing the default profile:
 
 ```powershell

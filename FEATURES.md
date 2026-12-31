@@ -33,9 +33,9 @@ See [archive acquisition](docs/features/archive-acquisition.md),
 | whisper.cpp Vulkan/Metal/CPU | Validated/Implemented | Vulkan is real-machine validated; Metal is implemented but awaits a real Mac run. |
 | OpenVINO Whisper | Validated | Real decode with honest recorded CPU fallback when an accelerator rejects the model. |
 | Windows ML Whisper | Validated | Packaged helper and real CPU Base decode; each completed audio chunk is atomically checkpointed so Cancel, app updates, or interrupted coding sessions resume the same transcript instead of restarting the day. GPU validation is scoped to the future packaged app in [#4](https://github.com/Naelus/broadcastify-cli/issues/4). |
-| Qwen3-ASR CPU preview | Implemented | Fast bounded-region preview with no fabricated word timing; retained full-day quality evaluation is tracked in [#2](https://github.com/Naelus/broadcastify-cli/issues/2). |
+| Qwen3-ASR CPU preview | Evaluated | [Three complete days](docs/validation/speech-placement.md) showed critical-word drift. Silent and steady regions are screened; timestamps describe the source region, not individual words. Keep this opt-in. |
 | Community-1 diarization | Validated | Accuracy default on CUDA/CPU; can improve an existing transcript without repeating ASR. A paired primary NAS can label one scheduled clip and queue one more within a shared time budget. Windows verifies the labels and handles overflow. |
-| Portable CPU speaker preview | Validated | Checksum-managed sherpa-onnx models, bounded chunks, atomic resume, and chunk-scoped anonymous labels; human scoring and supported accelerator research are tracked in [#3](https://github.com/Naelus/broadcastify-cli/issues/3). |
+| Portable CPU speaker preview | Validated | Checksum-managed sherpa-onnx models, bounded chunks, atomic resume and chunk-local anonymous labels. [CUDA took longer on the trial clips](docs/validation/speech-placement.md#speaker-preview-on-windows); [human scoring](https://github.com/Naelus/broadcastify-cli/issues/3) remains open. |
 | Persistent evidence store | Validated | SQLite/FTS, embeddings, incidents, summaries, Q&A, profiles/queues, prompt/source versioning and checkpoints; every review/query/brief/clip consumer enforces the retained revision. |
 
 See [audio processing](docs/features/audio-processing.md),

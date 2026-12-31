@@ -39,6 +39,7 @@ start.
 - [Analysis providers](model-providers.md)
 - [Archive rate limits](rate-limits.md)
 - [Retained-corpus validation](validation/retained-corpus.md)
+- [Full-day transcription and speaker placement](validation/speech-placement.md)
 
 ## Development records
 

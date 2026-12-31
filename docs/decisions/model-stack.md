@@ -34,7 +34,10 @@ Qwen3-ASR 0.6B INT8 is very fast on CPU and preserved the core meaning of the
 retained event set. The tested sherpa export has no token timing, however, and
 longer radio windows showed critical-word drift. It therefore uses honest source
 region bounds and never fabricates word timestamps. It is useful for fast
-preview, not yet the quote-level default.
+preview, not the quote-level default. The [three-day comparison](../validation/speech-placement.md)
+found disagreement on critical phrases in both directions. The new
+steady-noise guard fixes a narrower failure; it cannot restore missing
+token timestamps or establish that other phrases are safe to quote.
 
 ## Why diarization remains separate
 

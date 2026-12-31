@@ -100,6 +100,12 @@ applies only to that browser while the page is open. It uses the Windows job
 history, not an independent schedule. Neither channel forwards clips, names,
 model output, paths or raw error text.
 
+After pairing a storage host, open **System activity → Archive care → Check
+library**. **Verify NAS backups** checks finished results; **Verify originals
+outside window** separately reads and compares the raw blocks outside the
+selected local window. Both machines must support the latter check. Neither
+action removes working copies. See [recovery rules](../reference/storage-and-resume.md#archive-care).
+
 `lifecycle.log` in the working data directory records starts, normal closes and
 managed exceptions independently of the activity log. A start without a prior
 close indicates an abrupt stop; it does not identify the terminating process.
