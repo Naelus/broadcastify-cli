@@ -246,6 +246,14 @@ The adapter retains sanitized initialization lines such as the selected Vulkan a
 
 ## llama.cpp analysis
 
+On Windows x64, leave the local endpoint blank to launch a local server.
+A valid `LLAMA_SERVER_PATH`, then `PATH`, then a discovered WinGet install
+take precedence over the [optional Vulkan/CPU add-on](guides/windows-setup.md).
+An explicit missing path blocks fallback to the add-on. Clear or correct it
+first. **Check provider** checks discovery; **Test model** runs the selected
+model separately. The [installed-package check](validation/retained-corpus.md#windows-local-report-server-04126)
+covers reports and Ask, not whisper.cpp transcription or speaker labels.
+
 The managed local provider discovers `llama-server` from `LLAMA_SERVER_PATH` or `PATH` on every platform. On Linux/macOS it creates a private writable fallback `HOME`, `LLAMA_CACHE`, and `HF_HOME` only when the inherited home is absent or unwritable, which matters for numeric-user containers. `BROADCASTIFY_RUNTIME_DIR` can select that fallback root.
 
 Official release archives often place `llama-server` beside backend and GGML shared libraries. The launcher prepends that sibling directory to `LD_LIBRARY_PATH` on Linux or `DYLD_LIBRARY_PATH` on macOS **only for the llama-server child**. Do not export a llama release directory globally: exact joined AMD testing showed that whisper.cpp can otherwise load llama.cpp's incompatible GGML library first. Windows resolves the release DLLs through the executable directory and receives no Unix loader override.

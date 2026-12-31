@@ -187,6 +187,45 @@ preview clusters as chunk-local navigation aids, not a basis for assigning
 quotes or identifying people. Keep the production speaker pass on
 Community-1, including when delegated to a storage host.
 
+### Same audio in both engines (0.4.126)
+
+A fresh Windows comparison removes the context mismatch in the earlier
+five-minute test. We selected four non-random five-minute windows from
+different full days based on the saved transcripts and turns: high word
+count, frequent short turns, sparse speech and a gap with no saved speech.
+Both engines received the same 16 kHz mono PCM, verified by SHA-256 before
+and after each run. The application used fresh, separate caches. No
+recording, transcript, speaker label or account allowance was changed.
+
+| Window | Seconds, Community / preview | Turns | Clusters | Saved word midpoints covered | Miss / extra / confused s | Onset p50 / p90 s |
+|---|---:|---:|---:|---:|---:|---:|
+| Dense | 2.47 / 8.63 | 62 / 30 | 3 / 3 | 301 / 294 of 311 | 11.86 / 4.51 / 33.18 | 0.152 / 5.699 |
+| Brief exchanges | 1.66 / 8.97 | 80 / 30 | 4 / 4 | 227 / 188 of 247 | 21.60 / 5.06 / 38.69 | 1.687 / 6.602 |
+| Sparse | 1.03 / 6.39 | 14 / 15 | 3 / 2 | 23 / 23 of 25 | 0.66 / 0.61 / 7.41 | 0.017 / 0.034 |
+| Gap | 0.45 / 5.49 | 0 / 0 | 0 / 0 | No words | No detections | — |
+
+Pairs list Community-1 first. The preview's speech and speaker differences
+are relative to **fresh Community-1, not a person**. The full five minutes
+of each speech clip were scored with pyannote.metrics 4.1, optimal anonymous
+mapping within each clip, zero collar and no overlap exclusion. Onsets use
+the nearest preview start to each reference start. Pooled DER-style
+disagreement was 61.49% and JER-style disagreement was 75.40%. Neither
+engine returned overlapping labels here; the app uses Community-1's
+exclusive output. The separate gap does not enter either percentage.
+
+Community-1 (pyannote.audio 4.0.7, RTX 3090 CUDA) took **5.61 s** in total
+versus **29.47 s** for the preview (sherpa-onnx 1.13.4, three CPU threads).
+Times include reading PCM and saving the turn cache, not the shared audio
+preparation. Setup took another 4.47 / 0.31 s. Peak process working sets
+were 1,652 / 374 MiB. PyTorch peak allocated GPU memory was 438 MiB, not
+a measure of total board memory. Each engine loaded once in a separate
+process. This is not a NAS comparison or a whole-day speed estimate.
+
+Equal speaker counts concealed substantial differences during short calls.
+The preview covered 188 of 247 saved word midpoints there versus 227 for
+Community-1. Keep the preview optional. Neither model provides independent
+truth, and the saved words were produced with the production pipeline.
+
 ### What is still needed for a human score
 
 Human labels are a separate gate, not a relabeling of either model's output.

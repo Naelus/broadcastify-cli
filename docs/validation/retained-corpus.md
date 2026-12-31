@@ -122,6 +122,45 @@ days or reports. An intentionally mismatched recording digest was rejected
 and both earlier revisions still verified. SQLite integrity and foreign-key
 checks passed. No model inference or provider request was needed.
 
+### Portable analysis exports
+
+At a separate consistency checkpoint, fresh read-only exports on the
+Windows master matched **428/428** digests acknowledged by the paired
+primary store. Those revisions included 19,219 reports, 5,366 window
+checkpoints and 80,921 passage vectors. Sixty older days predated
+publication receipts. They passed a separate verification of the files,
+briefs and citations on primary storage; they are not counted as receipts.
+All four result files also matched for each of six recent days after
+both schedules ran. Receipts prove what the primary accepted at the
+time, not that an offline backup will survive later damage.
+
+## Windows local report server (0.4.126)
+
+The Windows x64 package pins the [upstream Vulkan build](https://github.com/ggml-org/llama.cpp/releases/tag/b9982).
+The 32,938,852-byte source ZIP is optional. Only 23 native files
+(88,681,824 bytes) are selected; their hashes also matched the reference
+installation. Explicit paths and discovered servers are preferred.
+The fallback was tested separately, with system discovery isolated to
+a temporary profile, a new loopback port and the existing local Gemma
+weights. No private transcript or archive allowance was used.
+
+The installed worker's provider check found the isolated binary. Its model
+test produced a valid structured response in 6.3 seconds. Separate local runs
+answered a one-word classification prompt correctly on both Vulkan (5.61 s)
+and four CPU threads (6.62 s) with fresh server startup and cached weights.
+The discrete GPU memory reading rose by 7,606 MiB in the Vulkan run. These
+single startup observations are not estimates of full-day throughput,
+power savings or report quality.
+
+In a separate installed-package test, two synthetic transcripts and their
+timelines were imported into a blank, in-memory database. Local Gemma
+produced two cited incidents. Opening both days again required **zero**
+additional generation calls. A range question returned the two distinct
+events, with a citation for each and both times matching the source
+timelines to the second. Startup through the answer took 20.11 seconds.
+This covers the single-machine analysis and lexical retrieval paths with
+short inputs, not transcription, remote delivery or semantic retrieval.
+
 ## UI and service validation
 
 The native Windows shell has been exercised at its 1240×900 reference size.
