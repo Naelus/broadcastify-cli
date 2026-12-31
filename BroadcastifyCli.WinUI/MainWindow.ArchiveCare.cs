@@ -108,6 +108,8 @@ public sealed partial class MainWindow
             status = $"{difference}s · {row.GetProperty("uncertain")} uncertain";
         else if (row.TryGetProperty("skipped", out _)) status = "Skipped · check files";
         else if (row.TryGetProperty("backup", out var backup)) status = backup.GetString() ?? status;
+        if (row.TryGetProperty("originals", out var originals))
+            status = $"{originals.GetString()} · {status}";
         return $"{row.GetProperty("day")} · {row.GetProperty("feed")} · {status}";
     }
 
@@ -127,6 +129,8 @@ public sealed partial class MainWindow
             ? "No current NAS receipt. This does not mean the copy is missing."
             : $"Last publication confirmed by NAS: {receipt}. Originals checked separately.";
         CareResult.Text = $"{missing} missing of {day.GetProperty("blocks")} referenced blocks. {confirmed}";
+        if (day.TryGetProperty("originals", out var originals))
+            CareResult.Text += $"\n{originals.GetString()}.";
         if (day.GetProperty("version").GetInt32() == 0)
         {
             CareResult.Text = "Recording not ready for inspection. Check Library for new blocks or incomplete files.";
@@ -153,9 +157,17 @@ public sealed partial class MainWindow
             var keep = int.Parse((string)((ComboBoxItem)CareRetention.SelectedItem).Tag);
             var selection = CareDay.SelectedIndex;
             var day = selection >= 0 ? _careDays[selection] : default;
-            var bulk = action is "audit" or "backups";
+            var bulk = action is "audit" or "backups" or "originals";
             if (action != "inventory" && (root != _careRoot || (selection < 0 && !bulk)))
                 throw new InvalidOperationException("Check this library first.");
+            if (bulk || action == "inventory")
+            {
+                // A stopped or failed refresh must not leave a stale positive check on screen.
+                CareDay.SelectedIndex = -1;
+                CareDay.ItemsSource = null;
+                _careDays = [];
+                CareSummary.Text = "";
+            }
             if (bulk)
             {
                 _auditCancellation = new();
@@ -167,6 +179,7 @@ public sealed partial class MainWindow
                 "inventory" => "Reading local timelines and publication receipts…",
                 "audit" => "Starting the local audio check…",
                 "backups" => "Checking retained days on the primary NAS…",
+                "originals" => $"Checking originals older than the {keep}-day window on both hosts…",
                 "preview" => "Preparing a separate recording for review…",
                 "recover" => "Verifying and retrieving missing originals…",
                 "restore" => "Checking the exact saved timeline, audio and transcript before restoration…",
@@ -211,6 +224,11 @@ public sealed partial class MainWindow
                         $"{result.GetProperty("published")} with Windows publications. " +
                         $"{result.GetProperty("rejected")} need review; {result.GetProperty("unchecked")} not checked. " +
                         "Problem days are listed first. Original blocks are checked separately.";
+                if (action == "originals")
+                    CareSummary.Text += $"\nOutside the window: {result.GetProperty("verified")} days verified " +
+                        $"({result.GetProperty("verified_blocks")} blocks, {result.GetProperty("verified_bytes").GetInt64() / 1073741824d:F2} GiB). " +
+                        $"{result.GetProperty("no_proof")} matched without completion proof; " +
+                        $"{result.GetProperty("rejected")} incomplete or different. Review flagged days first.";
                 CareResult.Text = _careDays.Length == 0 ? "No recordings found." : "Select a day to inspect.";
                 return;
             }

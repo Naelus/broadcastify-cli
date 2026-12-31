@@ -21,6 +21,16 @@ transcript and analysis. It does not prove that all original blocks are backed u
   and an absent completion proof are distinct outcomes. **Get missing originals
   from NAS** requires a matching, complete remote inventory and matching
   retained blocks. It retrieves only missing files, verifying each transfer.
+- **Verify originals outside window** checks all older days beyond the
+  selected 7, 30 or 90 days. Each machine reads its own original blocks
+  again, even if size and modification time have not changed. Only metadata
+  and hashes cross the paired connection. The check is sequential and
+  stoppable. Matching names, sizes and SHA-256 digests alone are not counted
+  as recoverable: the NAS also needs a completion proof for the exact set.
+  Review days with missing or different files and days without that proof
+  first. Updating both hosts is required for fresh verification. This is a
+  point-in-time comparison, not a new backup, a reason to delete the only
+  other copy, or a check of the contents of the original provider listing.
 - **Verify NAS backups** checks older days one at a time on the paired primary.
   The NAS checks its audio and transcript digests, summary, incidents and
   citations against the Windows master. It can save a missing portable analysis

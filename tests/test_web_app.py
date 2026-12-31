@@ -1195,7 +1195,7 @@ def test_archive_care_requires_original_proof_and_only_exports_missing_blocks(
 ) -> None:
     import hashlib
     from broadcastify_cli.archive_cache import remember_archive_identity, remember_complete_archive_day
-    from broadcastify_cli.archive_health import inventory, recover_missing
+    from broadcastify_cli.archive_health import inventory, recover_missing, verify_originals
 
     day = date(2026, 7, 12)
     root, nas = tmp_path / "local", tmp_path / "primary"
@@ -1250,6 +1250,31 @@ def test_archive_care_requires_original_proof_and_only_exports_missing_blocks(
             recover_missing(root, "90001", day, peer)
         assert (local / names[0]).read_bytes() == b"other"
         assert (recovered / names[1]).read_bytes() == b"second"
+        # A warm, metadata-only cache can hide a same-size replacement. A
+        # storage decision needs an independent read of each original.
+        import os
+        (local / names[0]).write_bytes(b"first")
+        (local / names[1]).write_bytes(b"second")
+
+        def check(keep):
+            view = inventory(root, peer, keep_days=keep)
+            verify_originals(root, view, peer, lambda *_: None)
+            return view
+
+        server.state.lan_catalog.inventory("90001", day)
+        assert check(7)["verified_bytes"] == 11
+        block = remote / names[1]
+        stamp = block.stat()
+        block.write_bytes(b"damage")
+        os.utime(block, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        damaged = check(7)
+        assert damaged["verified_bytes"] == 0 and damaged["rejected"] == 1
+        assert check(3650)["rejected"] == 0
+        assert (local / names[1]).read_bytes() == b"second" and block.read_bytes() == b"damage"
+        block.write_bytes(b"second")
+        assert remember_complete_archive_day(remote, "90001", day, ["1"])
+        partial = check(7)
+        assert partial["verified_bytes"] == 0 and partial["no_proof"] == 1
         session, _ = _request(conn, "GET", "/")
         access = dict(cookie=session.getheader("Set-Cookie").split(";", 1)[0],
                       token=server.state.session_token)

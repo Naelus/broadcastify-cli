@@ -1543,7 +1543,7 @@ def archive_care(output_dir: str, payload: dict[str, Any]) -> int:
     root = Path(output_dir)
     primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
     action = payload.get("action")
-    if action in ("inventory", "audit", "backups"):
+    if action in ("inventory", "audit", "backups", "originals"):
         result = archive_health.inventory(root, primary, int(payload["keep_days"]), database=DEFAULT_DATABASE)
         if action != "inventory":
             def progress(done, total):
@@ -1553,8 +1553,13 @@ def archive_care(output_dir: str, payload: dict[str, Any]) -> int:
                 archive_health.audit_legacy(root, result, progress)
             else:
                 try:
-                    archive_health.verify_backups(root, result, primary, progress)
+                    if action == "originals":
+                        archive_health.verify_originals(root, result, primary, progress)
+                    else:
+                        archive_health.verify_backups(root, result, primary, progress)
                 except (requests.RequestException, LanSyncError) as exc:
+                    if action == "originals":
+                        raise ValueError("Originals not verified. Check the connection and NAS version.") from exc
                     raise ValueError("Verify the primary NAS connection and version. Completed checks are retained.") from exc
     else:
         feed = str(payload["feed"])
@@ -1573,7 +1578,7 @@ def archive_care(output_dir: str, payload: dict[str, Any]) -> int:
             else:
                 raise ValueError("Unknown archive care action.")
         except (requests.RequestException, LanSyncError) as exc:
-            raise ValueError("Could not verify the primary NAS. Check its connection and sharing settings.") from exc
+            raise ValueError("Could not verify the primary NAS. Check its version, connection and sharing settings.") from exc
     emit({"type": "archive_care", "result": result})
     return 0
 

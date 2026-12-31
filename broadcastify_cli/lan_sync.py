@@ -1444,12 +1444,15 @@ class LanArchiveCatalog:
                 values.append(archive_date)
         return values
 
-    def inventory(self, feed_id: str, archive_date: date) -> list[ArchiveBlock]:
+    def inventory(self, feed_id: str, archive_date: date, *, fresh: bool = False) -> list[ArchiveBlock]:
         if not feed_id.isdigit():
             raise LanSyncError("A numeric feed ID is required.")
         day_dir = self._day_directory(feed_id, archive_date)
         if not day_dir.is_dir():
             return []
+        # Manual integrity checks must not trust a warm size/mtime cache.
+        # Keep their reads separate from synchronization and from one another.
+        hashes = ArchiveHashCache() if fresh else self.hashes
         blocks: list[ArchiveBlock] = []
         for path in sorted(day_dir.glob("*.mp3")):
             match = RAW_ARCHIVE_PATTERN.fullmatch(path.name)
@@ -1477,7 +1480,7 @@ class LanArchiveCatalog:
                     archive_date=archive_date.isoformat(),
                     filename=path.name,
                     size=stat.st_size,
-                    sha256=self.hashes.sha256(resolved),
+                    sha256=hashes.sha256(resolved),
                     modified_ns=stat.st_mtime_ns,
                     archive_id=archive_id,
                     listing_prefix=listing_prefix,
@@ -1492,6 +1495,7 @@ class LanArchiveCatalog:
         self,
         feed_id: str,
         archive_date: date,
+        available: Sequence[ArchiveBlock] | None = None,
     ) -> tuple[bool, tuple[ArchiveBlock, ...]]:
         """Return a durable exact day-completion proof, including empty days."""
 
@@ -1500,7 +1504,9 @@ class LanArchiveCatalog:
         if complete is None:
             return False, ()
         files, expected_count = complete
-        by_name = {value.filename: value for value in self.inventory(feed_id, archive_date)}
+        if available is None:
+            available = self.inventory(feed_id, archive_date)
+        by_name = {value.filename: value for value in available}
         blocks = tuple(by_name[path.name] for path in files if path.name in by_name)
         if len(blocks) != expected_count or len(blocks) != len(files):
             return False, ()
@@ -4947,6 +4953,8 @@ class LanArchiveSyncClient:
         peer: str,
         feed_id: str,
         archive_date: date,
+        *,
+        fresh: bool = False,
     ) -> tuple[
         list[ArchiveBlock],
         tuple[str, ...],
@@ -4956,7 +4964,8 @@ class LanArchiveSyncClient:
         with self._lan_session() as session:
             with session.get(
                 f"{peer}/api/lan/v1/blocks",
-                params={"feed_id": feed_id, "date": archive_date.isoformat()},
+                params={"feed_id": feed_id, "date": archive_date.isoformat(),
+                        "rehash": "1" if fresh else None},
                 headers=self._headers(),
                 timeout=(self.connect_timeout, min(self.read_timeout, 30.0)),
                 allow_redirects=False,
@@ -4991,6 +5000,10 @@ class LanArchiveSyncClient:
             or str(payload.get("archive_date") or "") != archive_date.isoformat()
         ):
             raise LanSyncError("The peer returned an incompatible archive inventory.")
+        if fresh and payload.get("rehashed") is not True:
+            raise LanSyncError("Update the primary NAS to support fresh verification of originals.")
+        if fresh and not isinstance(payload.get("complete"), bool):
+            raise LanSyncError("The peer did not report a valid completion status.")
         raw_blocks = payload.get("blocks")
         if not isinstance(raw_blocks, list) or len(raw_blocks) > MAX_BLOCKS_PER_DAY:
             raise LanSyncError("The peer returned too many or invalid archive blocks.")

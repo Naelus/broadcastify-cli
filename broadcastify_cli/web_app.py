@@ -2744,11 +2744,13 @@ def create_server(
                 query = parse_qs(parsed.query)
                 feed_id, archive_date = self._feed_date(query)
                 try:
-                    blocks = state.lan_catalog.inventory(feed_id, archive_date)
+                    fresh = query.get("rehash") == ["1"]
+                    blocks = state.lan_catalog.inventory(feed_id, archive_date, fresh=fresh)
                     complete, completion_blocks = (
                         state.lan_catalog.completion_inventory(
                             feed_id,
                             archive_date,
+                            blocks,
                         )
                     )
                 except LanSyncError as exc:
@@ -2760,6 +2762,7 @@ def create_server(
                         "node_id": state.lan_catalog.node_id,
                         "feed_id": feed_id,
                         "archive_date": archive_date.isoformat(),
+                        "rehashed": fresh,
                         "blocks": [block.to_dict() for block in blocks],
                         "complete": complete,
                         "completion_blocks": [

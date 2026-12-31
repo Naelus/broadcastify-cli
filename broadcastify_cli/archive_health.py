@@ -218,7 +218,7 @@ def inspect_day(root: Path, feed: str, day: date, *, compare_primary: str = "",
                   blocks=len(files), size=sum(s[1] for s in initial.values()), **cuts)
     if compare_primary:
         client, peer = _primary(compare_primary)
-        remote, _, complete, proof = client._inventory(peer, feed, day)
+        remote, _, complete, proof = client._inventory(peer, feed, day, fresh=True)
         remote_hashes = {b.filename:b.sha256 for b in remote}
         result.update(matched=sum(remote_hashes.get(k) == v for k, v in digests.items()),
                       absent=sum(k not in remote_hashes for k in digests),
@@ -320,6 +320,55 @@ def _export_folder(root: Path, feed: str, day: date, kind: str) -> Path:
     if not _plain(target):
         raise ValueError("Unsafe review destination.")
     return target
+
+
+def verify_originals(root: Path, overview: dict, primary: str, progress) -> None:
+    """Rehash both copies outside the chosen window, without copying audio."""
+    import requests
+
+    root = root.resolve()
+    targets = [d for d in overview["days"] if d["outside"] and not d["recent"]]
+    verified = size = blocks = no_proof = 0
+    if targets:
+        client, peer = _primary(primary)
+    for index, row in enumerate(targets, 1):
+        feed, day = row["feed"], date.fromisoformat(row["day"])
+        row["originals"] = "Check local originals"
+        if not row["version"] or row["missing"]:
+            progress(index, len(targets))
+            continue
+        try:
+            meta, files, signature = _snapshot(root, feed, day)
+            initial = _source_state(files)
+            if (len(files) != len(initial) or any(
+                source.get("source_size", initial[p.name][1]) != initial[p.name][1]
+                for p, source in zip(files, meta["sources"])
+            )):
+                continue
+            hashes = ArchiveHashCache()
+            local = {p.name: (initial[p.name][1], hashes.sha256(p)) for p in files}
+            remote, _, complete, proof = client._inventory(peer, feed, day, fresh=True)
+            if _snapshot(root, feed, day)[2] != signature or _source_state(files) != initial:
+                continue
+            if {b.filename: (b.size, b.sha256) for b in remote} != local:
+                row["originals"] = "Different NAS originals"
+            elif not complete or len(proof) != len(local):
+                row["originals"] = "Bytes match · no completion proof"
+                no_proof += 1
+            else:
+                row["originals"] = "Originals verified"
+                verified += 1
+                blocks += len(local)
+                size += sum(s for s, _ in local.values())
+        except (requests.RequestException, LanSyncError):
+            raise
+        except (ValueError, OSError, TypeError, KeyError, RuntimeError):
+            pass  # Unreadable or changing day. Never count it as verified.
+        finally:
+            progress(index, len(targets))
+    overview["days"].sort(key=lambda r: ("originals" not in r, r.get("originals") == "Originals verified"))
+    overview.update(verified=verified, verified_bytes=size, verified_blocks=blocks,
+                    no_proof=no_proof, rejected=len(targets)-verified-no_proof)
 
 
 def verify_backups(root: Path, overview: dict, primary: str, progress) -> None:
@@ -439,7 +488,7 @@ def recover_missing(root: Path, feed: str, day: date, primary: str) -> dict:
     if not missing:
         raise ValueError("No original blocks are missing.")
     client, peer = _primary(primary)
-    inventory, _, complete, proof = client._inventory(peer, feed, day)
+    inventory, _, complete, proof = client._inventory(peer, feed, day, fresh=True)
     blocks = {item.filename:item for item in proof}
     if (not complete or set(blocks) != {p.name for p in files}
             or len(inventory) != len(files)):

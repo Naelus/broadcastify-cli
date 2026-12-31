@@ -510,10 +510,12 @@ def create_lan_node_server(
                 archive_date = _date_value(
                     str((query.get("date") or [""])[0]).strip()
                 )
-                blocks = catalog.inventory(feed_id, archive_date)
+                fresh = query.get("rehash") == ["1"]
+                blocks = catalog.inventory(feed_id, archive_date, fresh=fresh)
                 complete, completion_blocks = catalog.completion_inventory(
                     feed_id,
                     archive_date,
+                    blocks,
                 )
                 self._json(
                     HTTPStatus.OK,
@@ -522,6 +524,7 @@ def create_lan_node_server(
                         "node_id": catalog.node_id,
                         "feed_id": feed_id,
                         "archive_date": archive_date.isoformat(),
+                        "rehashed": fresh,
                         "blocks": [block.to_dict() for block in blocks],
                         "complete": complete,
                         "completion_blocks": [

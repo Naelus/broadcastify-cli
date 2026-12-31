@@ -66,8 +66,9 @@ See [evidence analysis](docs/features/evidence-analysis.md),
 **System activity → [Archive care](docs/reference/storage-and-resume.md#archive-care)**
 checks older recording boundaries, ranks days by estimated timing differences
 and projects local storage use on either host. Windows can check NAS recovery
-records, restore only verified missing library files, compare original blocks
-against the primary NAS, and recover missing blocks to a separate folder.
+records, restore only verified missing library files, rehash original blocks
+on both machines for a day or outside the chosen storage window, and recover
+missing blocks to a separate folder.
 Compare the original and a decoded preview at the same audio change without
 rewriting the library. No automatic eviction or reanalysis.
 

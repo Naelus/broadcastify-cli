@@ -538,6 +538,8 @@
                                             <StackPanel x:Name="BackupChecks" Spacing="4" Visibility="Collapsed">
                                                 <Button Content="Verify NAS backups" Tag="backups" Click="ArchiveCare_Click" />
                                                 <TextBlock Text="Ask the NAS to verify older recordings, transcripts and reports, and save missing recovery records. Reads one day at a time. Does not replace files or process recent days." TextWrapping="Wrap" FontSize="12" />
+                                                <Button Content="Verify originals outside window" Tag="originals" Click="ArchiveCare_Click" />
+                                                <TextBlock Text="Re-read the original blocks on both hosts outside the selected window. One day at a time. Only hashes and file details cross the network. Nothing is deleted." TextWrapping="Wrap" FontSize="12" />
                                             </StackPanel>
                                             <ComboBox x:Name="CareDay" Header="Recording to inspect" HorizontalAlignment="Stretch"
                                                       SelectionChanged="CareDay_SelectionChanged" />
