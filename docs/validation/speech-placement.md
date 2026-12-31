@@ -226,6 +226,55 @@ The preview covered 188 of 247 saved word midpoints there versus 227 for
 Community-1. Keep the preview optional. Neither model provides independent
 truth, and the saved words were produced with the production pipeline.
 
+### NAS worker and Windows overflow on the same refreshes
+
+We examined the last saved speaker pass per day in 38 recent, finished
+day records. Of these, 28 used the NAS CPU and ten used Windows CUDA.
+Fifteen NAS records included the complete timing chain and a verified
+incremental resume point. We compared **all 15** against Community-1 on
+Windows 0.4.127. This is an observational comparison of job windows, not
+38 full-day reruns or a simultaneous benchmark.
+
+For each Windows replay we verified the indexed MP3 and transcript hashes,
+recreated the original 16 kHz mono FLAC from the recorded offset and
+checked the duration against the saved job (within half a second).
+We did not have the original spool file for an independent byte comparison.
+Both paths use the same Community-1 profile, speaker range 2–8, batch
+size 8, and a 30-second prefix for context. Scoring excluded that prefix
+and used the same midpoint ownership rule. No archived results changed.
+
+| Speaker stage | Total for 11.94 h input | Audio seconds per wall second |
+|---|---:|---:|
+| NAS CPU, worker time | 34 min 56 s | 20.5 |
+| NAS, offer through collection | 38 min 36 s | 18.6 |
+| Windows RTX 3090, warm worker | 2 min 34 s | 278.8 |
+
+Worker times include input verification, decoding, labeling and saving
+the turn cache. Windows was **13.6× faster** at that stage. Recreating
+and hashing the FLACs took an additional 17.61 s on Windows. Loading the
+Windows model once took 4.11 s. GPU board energy was 12.72 Wh during
+the measured worker intervals, plus 0.65 Wh for staging and 0.06 Wh for
+loading. The counter includes unrelated board activity and excludes CPU
+and other power. We did not measure NAS or whole-machine energy. Windows
+was also packaging a release during part of the replay.
+
+From offer to collection the extra 220 s across the NAS jobs included
+transfer, queueing and pickup. The median waits before and after the worker
+were 1.72 s and 5.24 s respectively, using wall clocks on different hosts.
+All 15 transcripts reused a timed-word checkpoint. The saved Windows
+recognition intervals were inside the corresponding offer/collection
+intervals; 13 intersected the recorded speaker inference interval itself.
+These are sums of job times, not elapsed time for the whole pipeline.
+
+The saved NAS labels and fresh Windows labels had the same number of
+clusters in every window. Each covered 9,829 of 10,496 saved word
+midpoints. After optimal label mapping within each window, pyannote.metrics
+found 0.017 s missing, 0.000 s extra and 0.017 s confused against 5,569.97
+NAS speaker-seconds. This is close agreement on these exclusive turns,
+not human accuracy, bit-for-bit identity or evidence about overlapping
+voices. Keep Community-1 on the NAS when it has capacity and use CUDA
+for overflow. This does not justify moving transcription or reports.
+
 ### What is still needed for a human score
 
 Human labels are a separate gate, not a relabeling of either model's output.
