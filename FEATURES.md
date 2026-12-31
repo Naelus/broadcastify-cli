@@ -29,7 +29,7 @@ See [archive acquisition](docs/features/archive-acquisition.md),
 | Capability | Status | Notes |
 |---|---|---|
 | Continuous daily audio | Validated | Combination precedes ASR/diarization; overlap-aware timeline manifest and atomic refresh. |
-| faster-whisper CUDA/CPU | Validated | CUDA is the Windows reference; CPU is available as a slower fallback. |
+| faster-whisper CUDA/CPU | Validated | Windows CUDA remains the reference. [Matched Turbo refreshes](docs/validation/speech-placement.md#matched-nas-turbo-replay) ran faster than real time on the NAS CPU, but the saved word timings and content did not agree closely enough to switch. |
 | whisper.cpp Vulkan/Metal/CPU | Validated/Implemented | Vulkan is real-machine validated; Metal is implemented but awaits a real Mac run. |
 | OpenVINO Whisper | Validated | Real decode with honest recorded CPU fallback when an accelerator rejects the model. |
 | Windows ML Whisper | Validated | Packaged helper and real CPU Base decode; each completed audio chunk is atomically checkpointed so Cancel, app updates, or interrupted coding sessions resume the same transcript instead of restarting the day. GPU validation is scoped to the future packaged app in [#4](https://github.com/Naelus/broadcastify-cli/issues/4). |

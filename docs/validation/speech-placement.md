@@ -110,9 +110,53 @@ including punctuation matched the exact text and both endpoints to 10 ms.
 The original recording and transcript were not changed. A replayed word
 not found in the original remains unverified.
 
-This is the Windows baseline only. Comparing NAS CPU precision modes
-requires the same audio, saved boundaries, resume points and decoder
-settings. The Qwen timings above are not that comparison.
+### Matched NAS Turbo replay
+
+We ran the same Turbo weights, recognizer versions and settings inside the
+0.4.128 Linux image with four CPU threads, an 8 GiB limit, no network and
+read-only inputs. The added speech runtime and model were temporary. Both
+hosts verified the saved audio and transcript hashes. The decoded PCM
+digests matched across hosts for all three sets of short clips and both
+resume intervals. No live transcripts or model settings were changed.
+
+The NAS runtime reported `int8_float32` for the quantized run and
+`float32` for the second. Model initialization took 0.98 s and 0.87 s.
+The NAS was serving the archive, and a low-priority file verification ran
+during part of the FP32 trial. These are observed timings, not peak capacity.
+The short windows exclude decoding. The two sustained jobs include it.
+
+| Runtime | 28 clips | Cues | Two refreshes | Busy refresh: words within 1 s |
+|---|---:|---:|---:|---:|
+| Windows CUDA FP16 | 13.99 s | 24/37 | 19.22 s | 1,497/1,498 |
+| NAS CPU INT8 | 132.71 s | 19/37 | 177.53 s | 1,167/1,498 |
+| NAS CPU FP32 | 287.08 s | 24/37 | 337.13 s | 1,387/1,498 |
+
+The cue check counts phrases present within five seconds of the stored
+segment. Equal counts need not be the same phrases. The separate busy-job
+word comparison excludes the 147 repeated reference words described above.
+It checks for the same normalized word with a midpoint within one second,
+not a word-error rate or a human assessment. Neither the original Windows
+output nor a new CPU transcript constitutes ground truth.
+
+For the mixed refresh, INT8 reproduced 693/774 timed words and 60/63
+numeric strings from the saved reference. FP32 reproduced 769/774
+timed words and 63/63 numeric strings. This number check looks for the
+same digit sequence within two seconds of a segment, not the same
+interpretation or context.
+
+On the busy job, the NAS reproduced 104/136 numeric strings with INT8
+and 135/136 with FP32. Both runs returned no words on six synthetic
+noise and silence groups (six lengths per group). The two refreshes
+covered 5,608.5 seconds including context and silence, about 31.6×
+real time at INT8 and 16.6× at FP32. Windows finished them 9.2×
+and 17.5× faster respectively. These rates do not include the rest
+of the pipeline, and there is no comparable NAS energy measurement.
+
+**Placement:** the NAS kept up with these samples even in FP32, but did
+not reproduce the Windows reference equally well on both recordings.
+Keep Turbo recognition on Windows and use the NAS for primary storage
+and scheduled speaker work. Do not reprocess historical transcripts on
+the strength of this comparison.
 
 ### New questions over older results
 
