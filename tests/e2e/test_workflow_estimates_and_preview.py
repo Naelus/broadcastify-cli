@@ -161,6 +161,17 @@ def test_whole_backlog_eta_is_shared_and_does_not_treat_a_schedule_as_a_worker(t
         assert paused["state"]=="paused" and paused["finish_latest"] is None
         client.list_master_jobs()
         assert client.last_workflow_eta==paused
+        # A follower's periodic status read must not pull the library, account
+        # pool or schedules. An index repair must still clear the displayed gap.
+        compact = client.master_library(workflow_only=True)
+        assert set(compact) == {"workflow"}
+        assert compact["workflow"]["stage_counts"]["index"] >= 1
+        _retained_analyzed_day(root, database, "90001", day, location="Main", start_seconds=10)
+        current = client.master_library(workflow_only=True)["workflow"]
+        assert current["ready_count"] == 1
+        full = client.master_library()
+        assert full["progress"][0]["is_complete"]
+        assert current["stage_counts"] == full["workflow"]["stage_counts"]
     finally:
         master.shutdown();master.server_close()
 

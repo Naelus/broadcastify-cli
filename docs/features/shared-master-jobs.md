@@ -17,6 +17,14 @@ predicted, so those waits are shown without a confident finish time. Pause,
 failure, data older than two minutes, or master disconnection also suppress
 finish times. These estimates are advisory and do not change completion checks.
 
+The visible web page requests a queue summary every 30 seconds, not the
+full list of recordings, profiles and schedules. Its counts and the ETA
+share display-only checks for unchanged, finished days. Recent and unfinished
+days are always checked. Opening the Library, inspecting a day and deciding
+what to download or resume are separate from these estimates. With an older
+Windows host, the same request can still return a full library. A failed
+refresh reports missing status instead of treating local copies as complete.
+
 ## Submit and control work
 
 Windows starts one worker per signed-in account. Closing the window releases

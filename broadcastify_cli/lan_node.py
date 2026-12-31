@@ -327,6 +327,12 @@ def create_lan_node_server(
             if parsed.path == "/api/lan/v1/library":
                 if job_manager is None:
                     raise FileNotFoundError
+                if parse_qs(parsed.query).get("view") == ["workflow"]:
+                    self._json(HTTPStatus.OK, {
+                        "protocol": LAN_PROTOCOL,
+                        "library": {"workflow": job_manager.display_workflow()},
+                    })
+                    return
                 with AnalysisStore(relay_database_path) as store:
                     transcript_spans = store.list_feed_spans()
                     schedules = store.list_feed_schedules()

@@ -1524,10 +1524,19 @@ function renderWorkflow(workflow) {
 }
 
 async function refreshWorkflow() {
+  const snapshot = state.bootstrap;
   try {
-    if (!document.hidden) renderWorkflow((await api("/api/workflow")).workflow);
+    if (document.hidden) return;
+    const { workflow } = await api("/api/workflow");
+    if (state.bootstrap !== snapshot) return;
+    // Jobs also renders these counts. Don't let its next tick restore startup data.
+    snapshot.workflow = workflow;
+    renderWorkflow(workflow);
   } catch {
-    byId("workflowFinish").textContent = "Queue refresh failed; displayed counts may be out of date. Waiting for the processing master.";
+    if (state.bootstrap !== snapshot) return;
+    snapshot.workflow = null;
+    renderWorkflow(null);
+    byId("workflowFinish").textContent = "Queue refresh failed. Waiting for the processing master.";
   } finally {
     // One in-flight refresh; avoid reloading evidence or stealing selection.
     setTimeout(refreshWorkflow, 30000);

@@ -646,6 +646,7 @@ class JobManager:
         self._overview_at = 0.0
         self._overview_busy = False
         self._overview_days = LibraryEstimateCache()
+        self._overview_scan = threading.Lock()
         # Recovery publishes the whole saved queue before any thread can claim it.
         with self._lock:
             self._restore_jobs()
@@ -782,6 +783,18 @@ class JobManager:
             self._condition.notify_all()
             return record
 
+    def _display_inputs(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        # The ETA and the status poll share display hints, never the job lock.
+        with self._overview_scan:
+            days = scan_local_library(
+                self.output_dir, self.database_path, _estimate_cache=self._overview_days
+            )
+        with AnalysisStore(self.database_path) as store:
+            return days, store.list_feed_schedules(), store.list_library_catchups()
+
+    def display_workflow(self) -> dict[str, Any]:
+        return build_library_workflow(*self._display_inputs())
+
     def overview(self) -> dict[str, Any]:
         """Include scheduled days that do not yet have a one-day native job ID."""
         with self._lock:
@@ -792,12 +805,7 @@ class JobManager:
                 self._overview_busy = True
                 def inspect():
                     try:
-                        days = scan_local_library(
-                            self.output_dir, self.database_path, _estimate_cache=self._overview_days
-                        )
-                        with AnalysisStore(self.database_path) as store:
-                            schedules = store.list_feed_schedules()
-                            catchups = store.list_library_catchups()
+                        days, schedules, catchups = self._display_inputs()
                         workflow = build_library_workflow(days,schedules,catchups)
                         pending_keys = {(d["feed_id"],d["archive_date"]) for d in workflow["days"]}
                         plan = build_library_resume_plan(days,{},schedules,catchups)
@@ -1767,6 +1775,16 @@ class RemoteMasterJobManager:
 
     def overview(self) -> dict[str, Any]:
         return dict(getattr(self.client, "last_workflow_eta", {}) or {})
+
+    def display_workflow(self) -> dict[str, Any]:
+        # Never substitute a partial local queue when Windows is unavailable.
+        try:
+            workflow = self.client.master_library(workflow_only=True).get("workflow")
+        except (LanSyncError, OSError) as exc:
+            self._raise_web_error(exc)
+        if not isinstance(workflow, dict):
+            raise WebRequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Windows workflow is unavailable.")
+        return workflow
 
     def list(self) -> list[dict[str, Any]]:
         pending = self._pending()
@@ -3049,17 +3067,7 @@ def create_server(
                 )
                 return
             if parsed.path == "/api/workflow":
-                # Followers must describe the Windows queue, not their partial
-                # local copies. Never substitute local completion when offline.
-                if state.master_client is not None:
-                    workflow = state.master_client.master_library().get("workflow")
-                else:
-                    days = scan_local_library(state.output_dir, state.database_path)
-                    with AnalysisStore(state.database_path) as store:
-                        workflow = build_library_workflow(
-                            days, store.list_feed_schedules(), store.list_library_catchups()
-                        )
-                self._json(HTTPStatus.OK, {"workflow": workflow})
+                self._json(HTTPStatus.OK, {"workflow": state.jobs.display_workflow()})
                 return
             if parsed.path == "/api/bootstrap":
                 library = _library_payload(state)

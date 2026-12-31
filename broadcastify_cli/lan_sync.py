@@ -3262,8 +3262,10 @@ class LanArchiveSyncClient:
             raise LanSyncError("The Windows master did not return a job snapshot.")
         return dict(job)
 
-    def master_library(self) -> dict[str, Any]:
-        value = self._master_request("GET", "/api/lan/v1/library")
+    def master_library(self, *, workflow_only: bool = False) -> dict[str, Any]:
+        # Older masters ignore the query and still include the workflow.
+        suffix = "?view=workflow" if workflow_only else ""
+        value = self._master_request("GET", "/api/lan/v1/library" + suffix)
         library = value.get("library")
         if not isinstance(library, Mapping):
             raise LanSyncError("The Windows master did not return its library state.")
