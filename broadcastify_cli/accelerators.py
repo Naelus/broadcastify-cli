@@ -425,6 +425,8 @@ def _torch_diagnostics() -> dict[str, Any]:
 
 
 def _openvino_diagnostics() -> dict[str, Any]:
+    from .managed_runtime import enable_openvino_addon
+    enable_openvino_addon()
     value: dict[str, Any] = {
         "runtime_installed": module_available("openvino"),
         "genai_installed": module_available("openvino_genai"),
@@ -651,6 +653,8 @@ def collect_accelerator_diagnostics(
         for value in openvino.get("device_details", [])
     ]
     openvino_asr = bool(openvino["genai_installed"] and openvino_devices)
+    packaged_ov = bool(sys.platform == "win32" and os.getenv("BROADCASTIFY_MANAGED_RUNTIME_MANIFEST")
+                       and not openvino["genai_installed"])
     windows_ml_runtime = bool(windows_ml["runtime_ready"])
     windows_ml_decode = bool(windows_ml["decode_ready"])
     cpu_ready = bool(faster_whisper_ready and module_available("torch"))
@@ -837,14 +841,18 @@ def collect_accelerator_diagnostics(
             diarization_ready=portable_ready,
             analysis_ready=llama_ready,
             transcription_setup=(
+                "Install the OpenVINO add-on under Settings → Setup, then use Test engine."
+                if packaged_ov else
                 'Install this app\'s OpenVINO optional dependencies (`pip install -e ".[openvino]"`), '
                 "then rerun the check and Test engine."
             ),
             transcription_action={
                 "stage": "transcription",
-                "kind": "configure-transcription",
-                "label": "Show OpenVINO setup",
+                "kind": "install-managed-openvino-runtime" if packaged_ov else "configure-transcription",
+                "label": "Set up OpenVINO" if packaged_ov else "Show OpenVINO setup",
                 "message": (
+                    "Install the optional Windows add-on. Test engine may download the selected model."
+                    if packaged_ov else
                     'Install the OpenVINO optional dependencies with `python -m pip '
                     'install -e ".[openvino]"`, then refresh the hardware check. '
                     "The first explicit engine test may acquire the selected model."

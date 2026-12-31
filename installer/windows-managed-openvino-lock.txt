@@ -1,0 +1,5 @@
+# CPython 3.12 / Windows x64. NumPy and huggingface-hub come from the host profile.
+openvino==2026.5.1 --hash=sha256:4820625a8b4e1070738ada559b0007200e6942fd73694102cef897397a1aa969
+openvino-genai==2026.5.1.0 --hash=sha256:d13075bbe54acee19f07a4349ba60b9146f467a51851f5f34285667b7a0b16fd
+openvino-tokenizers==2026.5.1.0 --hash=sha256:882d5d4a399a6ab72a8b7c5c0d1afacb4ef59d9d6797e27f86219a628e9947e7
+openvino-telemetry==2026.5.1 --hash=sha256:84f5bebf40a70fd442c78fdd7b2c62087cee05594610c538c85917819a6a65cf

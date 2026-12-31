@@ -103,5 +103,6 @@ port-forwarded or publicly proxied without real authentication and TLS. See
 Real Windows, Linux, and TrueNAS paths are validated. Apple Metal support is
 implemented but a real Mac workflow and cross-platform keychain integration are
 not current priorities. The standalone Windows installer and explicit managed
-CUDA runtime are now validated; remaining packaged accelerator work is limited
-to the optional OpenVINO/Vulkan lifecycle and a future signed release path.
+CUDA runtime are validated. OpenVINO is a separate opt-in add-on, so installing
+it cannot select a new interpreter for existing jobs. Packaged Vulkan and
+release signing remain open.

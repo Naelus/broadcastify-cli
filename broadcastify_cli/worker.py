@@ -99,6 +99,7 @@ from .library import (
 from .lan_sync import LanArchiveSyncClient, environment_flag
 from .managed_runtime import (
     ManagedRuntimeError,
+    enable_openvino_addon,
     install_managed_runtime,
     managed_runtime_status,
 )
@@ -1325,7 +1326,14 @@ def _profile_recovery_action(
                 ),
             }
     elif engine == "openvino":
+        enable_openvino_addon()
         if not module_available("openvino_genai"):
+            if packaged_managed_runtime_status("openvino") is not None:
+                return {
+                    "stage": stage, "kind": "install-managed-openvino-runtime",
+                    "label": "Set up OpenVINO",
+                    "message": "Install the optional OpenVINO add-on, then run Test engine.",
+                }
             return {
                 "stage": stage,
                 "kind": "configure-transcription",

@@ -123,6 +123,46 @@ function Verify-InstalledRuntime {
     }
 }
 
+function Test-OpenVinoAddon([string]$Phase) {
+    # Fresh install, simulated interruption after wheel installation, then
+    # offline resume and reuse across product upgrades. Never fetch a model.
+    $check = @'
+import os, sys
+from pathlib import Path
+from broadcastify_cli import managed_runtime as runtime
+phase, data, app = sys.argv[1:]
+os.environ[runtime.MANAGED_RUNTIME_ROOT_ENV] = str(Path(data) / "addon")
+os.environ[runtime.MANAGED_RUNTIME_MANIFEST_ENV] = str(Path(app) / "runtime/bootstrap/managed-runtime.json")
+def install(**extra):
+    return runtime.install_managed_runtime("openvino", emit_progress=lambda _: None, **extra)
+if phase == "new":
+    def interrupt(command, **kwargs):
+        if "--target" in command:
+            runtime._run_command(command, **kwargs)
+            raise InterruptedError
+        raise AssertionError("Unexpected installer step before wheel setup")
+    try:
+        install(runner=interrupt)
+    except InterruptedError:
+        state = runtime.managed_runtime_status("openvino")
+        assert state["partial"] and not state["ready"]
+    else:
+        raise AssertionError("Did not exercise interruption")
+os.environ["UV_OFFLINE"] = "1"
+status = install()
+assert status["ready"] and not status["python_path"]
+if phase != "new":
+    assert status["reused"]
+runtime.enable_openvino_addon()
+import openvino_genai
+assert hasattr(openvino_genai, "WhisperPipeline")
+assert Path(openvino_genai.__file__).resolve().is_relative_to(Path(data).resolve())
+print("OpenVINO add-on verified:", phase)
+'@
+    & $bundledPython -I -B -c $check $Phase $testDataDirectory $installDirectory
+    if ($LASTEXITCODE -ne 0) { throw "OpenVINO add-on verification failed: $Phase" }
+}
+
 function Uninstall-Product {
     if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
         throw "Installed uninstaller was not found: $uninstaller"
@@ -149,8 +189,10 @@ try {
     }
 
     $beforeUpgrade = Get-Content -LiteralPath $sentinelPath -Raw
+    Test-OpenVinoAddon "new"
     Install-Product
     Verify-InstalledRuntime
+    Test-OpenVinoAddon "upgrade"
     if ((Get-Content -LiteralPath $sentinelPath -Raw) -ne $beforeUpgrade) {
         throw "The retained lifecycle sentinel changed during same-version upgrade."
     }
@@ -165,6 +207,7 @@ try {
 
     Install-Product
     Verify-InstalledRuntime
+    Test-OpenVinoAddon "reinstall"
     Uninstall-Product
     if (Test-Path -LiteralPath $installDirectory) {
         throw "Final uninstall left the application directory behind: $installDirectory"

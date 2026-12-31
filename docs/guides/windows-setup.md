@@ -28,8 +28,22 @@ wheels into the base installer. Their acquisition remains explicit. The
 portable CPU profile works without a system Python installation. The packaged
 NVIDIA path can install its own isolated Python, CUDA PyTorch, faster-whisper,
 and Community-1 dependencies without a source checkout or separate virtual
-environment. OpenVINO, Vulkan, and local Gemma retain the boundaries documented
-in [hardware backends](../hardware-backends.md).
+environment. Vulkan and local Gemma retain the boundaries documented in
+[hardware backends](../hardware-backends.md).
+
+For OpenVINO, use **Settings → Setup → Set up OpenVINO Whisper**. This
+optional add-on for the bundled or managed Windows x64 Python 3.12 installs
+four hash-pinned wheels (about 94 MB to download and 280 MB installed,
+plus the resumable cache). It does not replace Python, CUDA or the selected
+archive engine. Cancel and retry to resume. The app opts out of OpenVINO
+telemetry for setup and use. The add-on is retained across updates and
+uninstall, separate from the application binaries.
+
+Select OpenVINO and use **Test engine** to check a device. This separate
+step may download the selected model. An add-on installation verifies the
+Whisper runtime, not GPU compatibility or recognition accuracy. If the device
+rejects a model at startup or generation the app reports CPU fallback.
+External Python installations should use their own compatible packages.
 
 For CUDA faster-whisper or Community-1, choose **Settings → Setup → Packaged
 CUDA runtime → Install runtime**. The confirmation discloses the persistent

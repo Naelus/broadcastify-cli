@@ -16,6 +16,7 @@ $project = Join-Path $repositoryRoot "BroadcastifyCli.WinUI\BroadcastifyCli.WinU
 $innoScript = Join-Path $repositoryRoot "installer\BroadcastifyDesktop.iss"
 $constraints = Join-Path $repositoryRoot "installer\windows-runtime-constraints.txt"
 $cudaRequirementsSource = Join-Path $repositoryRoot "installer\windows-managed-cuda-lock.txt"
+$ovRequirementsSource = Join-Path $repositoryRoot "installer\windows-managed-openvino-lock.txt"
 $publicReleaseScanner = Join-Path $repositoryRoot "scripts\scan_public_release.py"
 $packagingPreflight = Join-Path $repositoryRoot "scripts\verify_windows_packaging_preflight.ps1"
 $pythonVersion = "3.12.10"
@@ -443,6 +444,9 @@ if (-not (Test-Path -LiteralPath $cudaRequirementsSource -PathType Leaf)) {
 }
 $packagedCudaRequirements = Join-Path $bootstrapRoot "windows-managed-cuda-lock.txt"
 Copy-Item -LiteralPath $cudaRequirementsSource -Destination $packagedCudaRequirements
+$packagedOvRequirements = Join-Path $bootstrapRoot "windows-managed-openvino-lock.txt"
+Copy-Item -LiteralPath $ovRequirementsSource -Destination $packagedOvRequirements
+$ovSha256 = (Get-FileHash -LiteralPath $packagedOvRequirements -Algorithm SHA256).Hash.ToLowerInvariant()
 $cudaRequirementsSha256 = (
     Get-FileHash -LiteralPath $packagedCudaRequirements -Algorithm SHA256
 ).Hash
@@ -495,7 +499,21 @@ $managedRuntimeManifest = [ordered]@{
         path = "windows-managed-cuda-lock.txt"
         sha256 = $cudaRequirementsSha256.ToLowerInvariant()
     }
+    openvino_requirements = [ordered]@{
+        path = "windows-managed-openvino-lock.txt"
+        sha256 = $ovSha256
+    }
     profiles = [ordered]@{
+        openvino = [ordered]@{
+            revision = "genai-2026.5.1-py312-r1"
+            display_name = "OpenVINO Whisper add-on"
+            python_version = $pythonVersion
+            requirements_artifact = "openvino_requirements"
+            estimated_installed_bytes = 300000000
+            packages = @(Get-Content -LiteralPath $packagedOvRequirements | Where-Object { $_ -match '^[a-z]' } | ForEach-Object { $_.Split(' ')[0] })
+            source_urls = @("https://pypi.org/", "https://files.pythonhosted.org/")
+            licenses = @("OpenVINO: Apache-2.0", "See the installed wheel metadata for component licenses.")
+        }
         cuda = [ordered]@{
             revision = "cuda-cu128-py312-r1"
             display_name = "NVIDIA CUDA transcription and speaker labels"
@@ -660,7 +678,8 @@ $manifest = [ordered]@{
         uv_source_wheel_sha256 = $uvWheelSha256
         app_wheel_sha256 = $appWheelSha256
         cuda_requirements_sha256 = $cudaRequirementsSha256
-        profiles = @("cuda")
+        openvino_requirements_sha256 = $ovSha256
+        profiles = @("cuda", "openvino")
     }
     runtime_pruning = [ordered]@{
         test_tree_count = $prunableRuntimeTests.Count

@@ -250,7 +250,16 @@ An existing llama.cpp/Ollama/LM Studio-style loopback server can be used instead
 
 ## Intel/OpenVINO
 
-Install the optional packages with `pip install -e ".[openvino]"`, choose OpenVINO plus AUTO/GPU/NPU, and select **Verify profile** or **Test engine**. That explicit action may download the selected official OpenVINO Whisper model, then decodes one second of generated silence through the same long-recording adapter used by archive jobs. It proves execution, not radio accuracy. The general hardware check remains download-free.
+Use **Settings → Setup → Set up OpenVINO Whisper** on packaged Windows x64
+Python 3.12, or `pip install -e ".[openvino]"` in a source environment.
+The Windows add-on lives outside the selected interpreter. Its dependency
+lock, staging and receipt are distinct from CUDA; a failed install cannot
+be selected. The app sets [OpenVINO's process-local opt-out](https://github.com/openvinotoolkit/telemetry)
+before loading the runtime. Choose OpenVINO plus AUTO/GPU/NPU and select
+**Verify profile** or **Test engine**. That explicit action may download the
+selected official OpenVINO Whisper model and then decodes one second of
+generated silence through the archive adapter. It proves execution, not radio
+accuracy. The general hardware check remains download-free.
 
 The adapter uses INT8 model mappings for Tiny through Large V3 Turbo, including `OpenVINO/distil-whisper-large-v3-int8-ov`. English-suffixed Web UI choices such as `tiny.en` normalize to the same managed model. The current [OpenVINO GenAI documentation](https://docs.openvino.ai/2026/openvino-workflow-generative/inference-with-genai.html) lists WhisperPipeline on CPU, GPU, and NPU, and the [2026 release notes](https://docs.openvino.ai/nightly/about-openvino/release-notes-openvino.html) add word-level Whisper timestamps across those devices. OpenVINO 2026.2.1's [NPU Whisper guidance](https://docs.openvino.ai/2026/openvino-workflow-generative/inference-with-genai/inference-with-genai-on-npu.html) says the ordinary Whisper GenAI pipeline works on NPU without NPU-specific pipeline flags, so the app no longer injects the obsolete static-pipeline override.
 

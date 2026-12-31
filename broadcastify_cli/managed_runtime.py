@@ -208,7 +208,9 @@ def managed_runtime_status(
     profile = _profile_from_manifest(manifest, profile_id)
     paths = _runtime_paths(runtime_root, profile_id, str(profile["revision"]))
     receipt = _receipt(paths["final"])
+    addon = profile_id == "openvino"
     python_path = paths["final"] / "Scripts" / "python.exe"
+    marker = paths["final"] / "openvino_genai" / "__init__.py" if addon else python_path
     requirements_hash = _expected_artifact_hash(
         manifest, str(profile["requirements_artifact"])
     )
@@ -217,7 +219,9 @@ def managed_runtime_status(
         and receipt.get("profile") == profile_id
         and receipt.get("revision") == profile["revision"]
         and receipt.get("requirements_sha256") == requirements_hash
-        and python_path.is_file()
+        and requirements_hash
+        and marker.is_file()
+        and (not addon or receipt.get("packages") == {"whisper": True})
     )
     partial = paths["partial"].is_dir()
     estimated = max(0, int(profile.get("estimated_installed_bytes", 0)))
@@ -231,7 +235,9 @@ def managed_runtime_status(
         for value in profile.get("licenses", [])
         if str(value).strip()
     ]
-    if ready:
+    if ready and addon:
+        message = "OpenVINO is installed alongside your current runtime. Use Test engine to verify the selected device."
+    elif ready:
         message = (
             f"{profile['display_name']} is installed. Restart the app to select "
             "it, then run Verify profile for execution proof."
@@ -252,7 +258,7 @@ def managed_runtime_status(
         "revision": str(profile["revision"]),
         "ready": ready,
         "partial": partial,
-        "python_path": str(python_path) if ready else "",
+        "python_path": str(python_path) if ready and not addon else "",
         "storage_path": str(paths["final"]),
         "cache_path": str(paths["cache"]),
         "estimated_installed_bytes": estimated,
@@ -430,6 +436,20 @@ def _directory_size(path: Path) -> int:
     return total
 
 
+def enable_openvino_addon() -> None:
+    """Load an explicitly installed add-on without changing the host interpreter."""
+    os.environ["OPENVINO_TELEMETRY_OPTOUT"] = "1"
+    if (sys.platform != "win32" or sys.version_info[:2] != (3, 12)
+            or not os.getenv(MANAGED_RUNTIME_MANIFEST_ENV)):
+        return
+    try:
+        status = managed_runtime_status("openvino")
+    except (ManagedRuntimeError, ValueError, OSError):
+        return  # Older packages and standalone environments use their own imports.
+    if status["ready"] and status["storage_path"] not in sys.path:
+        sys.path.append(status["storage_path"])
+
+
 def install_managed_runtime(
     profile_id: str,
     *,
@@ -489,6 +509,42 @@ def install_managed_runtime(
                 "NO_COLOR": "1",
             }
         )
+
+        if profile_id == "openvino":
+            if sys.platform != "win32" or sys.version_info[:2] != (3, 12) or sys.maxsize <= 2**32:
+                raise ManagedRuntimeError("The packaged OpenVINO add-on requires Windows x64 Python 3.12.")
+            if paths["final"].exists():
+                raise ManagedRuntimeError("A conflicting OpenVINO installation exists. Review it before reinstalling.")
+            environment["OPENVINO_TELEMETRY_OPTOUT"] = "1"
+            progress(2, "Preparing a separate OpenVINO directory; the current Python runtime is unchanged.")
+            paths["partial"].mkdir(exist_ok=True)
+            progress(3, "Downloading and verifying pinned Windows wheels. Cancel to resume later.")
+            runner([str(uv_path), "pip", "install", "--target", str(paths["partial"]),
+                    "--python", sys.executable, "--only-binary", ":all:", "--no-deps",
+                    "--require-hashes", "--link-mode", "copy", "--requirements", str(requirements_path),
+                    "--color", "never"], environment=environment, on_line=lambda line: progress(3, line))
+            progress(4, "Checking the isolated Whisper add-on with this app's Python…")
+            check = (
+                "from pathlib import Path; import json, sys; "
+                "target = Path(sys.argv[1]); sys.path.append(str(target)); "
+                "import openvino, openvino_genai, openvino_tokenizers, openvino_telemetry; "
+                "mods = (openvino, openvino_genai, openvino_tokenizers, openvino_telemetry); "
+                "print(json.dumps({'whisper': hasattr(openvino_genai, 'WhisperPipeline') and "
+                "all(Path(m.__file__).resolve().is_relative_to(target) for m in mods)}))"
+            )
+            lines = runner([sys.executable, "-I", "-B", "-c", check, str(paths["partial"])],
+                           environment=environment, on_line=lambda line: progress(4, line))
+            if not lines or lines[-1] != json.dumps({"whisper": True}):
+                raise ManagedRuntimeError("Could not verify the separate OpenVINO add-on. Check existing packages.")
+            progress(5, "Saving the verified OpenVINO add-on…")
+            _write_json_atomic(paths["partial"] / "broadcastify-runtime.json", {
+                "schema_version": 1, "profile": profile_id, "revision": profile["revision"],
+                "installed_at": _utc_now(), "installed_bytes": _directory_size(paths["partial"]),
+                "app_version": manifest["app_version"], "requirements_sha256": requirements_artifact["sha256"].lower(),
+                "packages": {"whisper": True},
+            })
+            paths["partial"].rename(paths["final"])
+            return managed_runtime_status(profile_id, root=runtime_root, manifest_path=manifest["_path"])
 
         progress(2, f"Preparing isolated Python {profile['python_version']}…")
         runner(

@@ -1363,6 +1363,10 @@
                                                                 Click="ManagedRuntimeInstall_Click" VerticalAlignment="Center" />
                                                     </Grid>
                                                 </Border>
+                                                <StackPanel Spacing="4">
+                                                    <Button x:Name="OpenVinoAddonButton" Content="Set up OpenVINO Whisper" Click="ManagedRuntimeInstall_Click" />
+                                                    <TextBlock Text="Optional Windows x64 add-on for Python 3.12. Keeps CUDA and your selected engine. Download and verify a model separately with Test engine." TextWrapping="Wrap" FontSize="12" />
+                                                </StackPanel>
                                             </StackPanel>
                                         </Border>
 

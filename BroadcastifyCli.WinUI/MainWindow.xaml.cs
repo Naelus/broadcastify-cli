@@ -130,7 +130,6 @@ public sealed partial class MainWindow : Window
     private bool _huggingFaceTokenConfigured;
     private bool _cudaAvailable;
     private ProfileSetupAction? _profileRecoveryAction;
-    private ManagedRuntimeStatus? _managedCudaRuntime;
     private int _diagnosticsLoadVersion;
     private string _configuredPythonRuntimePath = "";
     private bool _pythonRuntimeInputReady;
@@ -2921,6 +2920,10 @@ public sealed partial class MainWindow : Window
                 SettingsTabView.SelectedItem = ProcessingSettingsTab;
                 ManagedRuntimeInstall_Click(sender, e);
                 break;
+            case "install-managed-openvino-runtime":
+                SettingsTabView.SelectedItem = ProcessingSettingsTab;
+                ManagedRuntimeInstall_Click(OpenVinoAddonButton, e);
+                break;
             default:
                 SettingsTabView.SelectedItem = ProcessingSettingsTab;
                 AdvancedProcessingExpander.IsExpanded = true;
@@ -5099,7 +5102,7 @@ public sealed partial class MainWindow : Window
         }
         if (!_worker.HasBundledManagedRuntime)
         {
-            _managedCudaRuntime = null;
+            OpenVinoAddonButton.IsEnabled = false;
             ManagedRuntimeStateText.Text = "Not packaged";
             ManagedRuntimeDetailText.Text =
                 "Managed setup is available in the installed Windows package.";
@@ -5109,19 +5112,18 @@ public sealed partial class MainWindow : Window
         }
         try
         {
-            _managedCudaRuntime = await _worker.GetManagedRuntimeStatusAsync(
+            var cuda = await _worker.GetManagedRuntimeStatusAsync(
                 "cuda",
                 CancellationToken.None);
-            if (_managedCudaRuntime is null)
+            if (cuda is null)
             {
                 throw new InvalidOperationException(
                     "The managed runtime worker returned no status.");
             }
-            ApplyManagedRuntimeStatus(_managedCudaRuntime);
+            ApplyManagedRuntimeStatus(cuda);
         }
         catch (Exception exception)
         {
-            _managedCudaRuntime = null;
             ManagedRuntimeStateText.Text = "Needs attention";
             ManagedRuntimeDetailText.Text = exception.Message;
             ManagedRuntimeInstallButton.Content = "Retry check";
@@ -5132,7 +5134,6 @@ public sealed partial class MainWindow : Window
 
     private void ApplyManagedRuntimeStatus(ManagedRuntimeStatus status)
     {
-        _managedCudaRuntime = status;
         ManagedRuntimeStateText.Text = status.Ready
             ? "Installed"
             : status.Partial
@@ -5168,17 +5169,29 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
-        if (_managedCudaRuntime is null)
+        var addon = sender == OpenVinoAddonButton;
+        ManagedRuntimeStatus? current;
+        try
         {
-            await RefreshManagedRuntimeStatusAsync();
+            current = await _worker.GetManagedRuntimeStatusAsync(
+                addon ? "openvino" : "cuda", CancellationToken.None);
         }
-        var current = _managedCudaRuntime;
-        if (current is null)
+        catch (Exception ex)
+        {
+            await ShowErrorAsync(ex);
+            return;
+        }
+        if (current is null || _windowClosed || _operationCancellation is not null)
         {
             return;
         }
         if (current.Ready)
         {
+            if (addon)
+            {
+                await ShowMessageAsync("OpenVINO add-on installed", current.Message);
+                return;
+            }
             SelectManagedRuntime(current);
             await ShowMessageAsync(
                 "Restart to use the managed runtime",
@@ -5192,8 +5205,12 @@ public sealed partial class MainWindow : Window
         var confirmation = new ContentDialog
         {
             XamlRoot = ((FrameworkElement)Content).XamlRoot,
-            Title = $"{action} packaged CUDA runtime?",
-            Content = CreateDialogTextContent(
+            Title = addon ? $"{action} the OpenVINO add-on?" : $"{action} packaged CUDA runtime?",
+            Content = CreateDialogTextContent(addon
+                ? $"Installs about {current.EstimatedStorage} in {current.StoragePath}, plus the resumable download cache. " +
+                  $"SHA-256 pinned binary wheels from {string.Join(", ", current.SourceUrls)}. {string.Join(" ", current.Licenses)} " +
+                  "No model, driver, engine change or archive request. Cancel to resume later."
+                :
                 $"This explicit setup uses about {current.EstimatedStorage} in "
                 + $"{current.StoragePath}. It downloads an isolated Python runtime and "
                 + "pinned binary wheels from the sources shown on this page. Package "
@@ -5201,7 +5218,7 @@ public sealed partial class MainWindow : Window
                 + "cache so a later retry can resume. No Broadcastify request is made."),
             PrimaryButtonText = action,
             CloseButtonText = "Not now",
-            DefaultButton = ContentDialogButton.Primary,
+            DefaultButton = addon ? ContentDialogButton.Close : ContentDialogButton.Primary,
         };
         if (await confirmation.ShowAsync() != ContentDialogResult.Primary)
         {
@@ -5212,19 +5229,26 @@ public sealed partial class MainWindow : Window
         var activity = current.Partial ? "Resuming" : "Installing";
         SetBusy(
             true,
-            $"{activity} the managed CUDA runtime…",
+            $"{activity} {current.DisplayName}…",
             jobRunning: true);
         JobProgress.IsIndeterminate = true;
         try
         {
             var installed = await _worker.InstallManagedRuntimeAsync(
-                "cuda",
+                current.Profile,
                 HandleWorkerMessage,
                 _operationCancellation.Token);
             if (installed is null || !installed.Ready)
             {
                 throw new InvalidOperationException(
                     "The managed runtime installer ended without a verified environment.");
+            }
+            if (addon)
+            {
+                StatusText.Text = "OpenVINO add-on installed";
+                await ShowMessageAsync("OpenVINO add-on installed", installed.Message +
+                    " Your current engine is unchanged. The first explicit test may download a model.");
+                return;
             }
             ApplyManagedRuntimeStatus(installed);
             SelectManagedRuntime(installed);
@@ -8984,6 +9008,7 @@ public sealed partial class MainWindow : Window
         ManagedRuntimeInstallButton.IsEnabled = interactive
             && pipelineIdle
             && _worker?.HasBundledManagedRuntime == true;
+        OpenVinoAddonButton.IsEnabled = ManagedRuntimeInstallButton.IsEnabled;
         SetupAccountActionButton.IsEnabled = interactive;
         SetupTranscriptionActionButton.IsEnabled = interactive && pipelineIdle;
         SetupDiarizationActionButton.IsEnabled = interactive && pipelineIdle;

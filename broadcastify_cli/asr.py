@@ -1649,6 +1649,8 @@ class OpenVinoWhisperAsr:
         huggingface_token: str | None = None,
         chunk_seconds: int = 300,
     ) -> None:
+        from .managed_runtime import enable_openvino_addon
+        enable_openvino_addon()
         try:
             import openvino_genai as ov_genai
         except ModuleNotFoundError as exc:
