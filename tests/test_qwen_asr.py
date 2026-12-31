@@ -18,7 +18,6 @@ from broadcastify_cli.qwen_asr import (
     QWEN3_ASR_MODEL_DIRECTORY,
     QWEN3_ASR_REQUIRED_FILES,
     SherpaQwen3Asr,
-    _SpeechSlice,
     _safe_extract_qwen_archive,
     _write_qwen_manifest,
     find_qwen3_asr_model,
@@ -133,9 +132,11 @@ def test_qwen_preparation_verifies_and_atomically_installs_local_assets(
     assert not list(installed.parent.glob(".qwen3-asr-install-*"))
 
 
-def test_qwen_transcription_uses_supplied_audio_bounds_not_token_timestamps(
+def test_qwen_preserves_quiet_turn_bounds_without_quoting_static_or_silence(
     monkeypatch, tmp_path: Path
 ) -> None:
+    import numpy as np
+
     class FakeStream:
         def __init__(self) -> None:
             self.result = SimpleNamespace(text="")
@@ -171,17 +172,18 @@ def test_qwen_transcription_uses_supplied_audio_bounds_not_token_timestamps(
     adapter._recognizer = FakeRecognizer()
     adapter._last_duration = 0.0
     adapter._probe_samples = None
-    monkeypatch.setattr(
-        adapter,
-        "_iter_hint_slices",
-        lambda _path, _hints: iter(
-            [_SpeechSlice(12.5, 13.5, [0.0] * 16_000)]
-        ),
-    )
+    # A speaker model can mark a carrier as a turn. This decoder always
+    # produces a critical claim, even for silence, if we send it those bytes.
+    rng = np.random.default_rng(92)
+    hiss = rng.normal(0, .03, 16_000).astype("float32")
+    quiet = rng.normal(0, .0001, 16_000).astype("float32")
+    quiet[3600:7550] *= 10
+    samples = np.concatenate((np.zeros_like(hiss), hiss, quiet))
+    monkeypatch.setattr(adapter, "_iter_pcm_blocks", lambda _: iter([(168_000, samples)]))
 
     result = adapter.transcribe(
         tmp_path / "radio.wav",
-        segment_hints=[(12.5, 13.5)],
+        segment_hints=[(10.5, 11.5), (11.5, 12.5), (12.5, 13.5)],
     )
 
     assert [(value.start, value.end, value.text) for value in result.segments] == [
@@ -194,6 +196,15 @@ def test_qwen_transcription_uses_supplied_audio_bounds_not_token_timestamps(
         result.metadata["minimum_diarization_region_seconds"]
         == QWEN3_ASR_MIN_HINT_SECONDS
     )
+
+    # If none of the speaker hints are usable the detector supplies the
+    # timestamps. A discarded speaker turn must not receive credit for them.
+    monkeypatch.setattr(adapter, "_iter_vad_slices", lambda _: iter([
+        qwen_module._SpeechSlice(10.5, 11.5, hiss), qwen_module._SpeechSlice(12.5, 13.5, quiet),
+    ]))
+    fallback = adapter.transcribe(tmp_path / "radio.wav", segment_hints=[(0, .1)])
+    assert fallback.segments == result.segments
+    assert fallback.metadata["timestamp_source"] == "silero-vad-speech-bounds"
 
 
 def test_qwen_ignores_short_diarization_fragments_that_invite_filler() -> None:

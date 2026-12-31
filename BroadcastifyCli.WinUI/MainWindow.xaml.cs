@@ -5169,7 +5169,7 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
-        var addon = sender == OpenVinoAddonButton;
+        var addon = ReferenceEquals(sender, OpenVinoAddonButton);
         ManagedRuntimeStatus? current;
         try
         {

@@ -1408,6 +1408,7 @@ class LocalTranscriber:
                     timing.skip = True
                 if (
                     isinstance(self._external_asr, SherpaQwen3Asr)
+                    and asr_metadata.get("timestamp_source") == "pyannote-exclusive-speaker-turns"
                     and turns
                     and getattr(
                         self,

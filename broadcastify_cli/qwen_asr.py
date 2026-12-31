@@ -73,6 +73,31 @@ class _SpeechSlice:
     samples: Any
 
 
+def _lacks_speech_signal(samples) -> bool:
+    """Guard against a decoder producing speech from steady carrier noise."""
+    import numpy as np
+
+    # Measure modulation in 20 ms frames. Ignore digital gaps: padding on
+    # either side of static is not a speech onset. Keep brief changes in a
+    # long region even when they barely affect the overall percentiles.
+    # Fewer than 100 ms of active samples cannot substantiate a phrase.
+    n = 320
+    frames = len(samples) // n
+    if frames < 5:
+        return True
+    windows = np.asarray(samples[:frames * n]).reshape(frames, n)
+    power = np.mean(np.square(windows, dtype=np.float64), axis=1)
+    peak = power.max()
+    if not np.isfinite(peak) or peak == 0:
+        return True
+    active = power[power > peak * 1e-5]
+    if len(active) < 5:
+        return True
+    low, middle, high = np.percentile(active, [10, 50, 90])
+    # Less than ~4 dB central variation with no 6 dB peak over the median.
+    return bool(high < 2.5 * low and peak < 4 * middle)
+
+
 def normalize_qwen3_asr_model_name(model_name: str) -> str:
     normalized = str(model_name or "").strip().lower().replace("_", "-")
     try:
@@ -610,21 +635,26 @@ class SherpaQwen3Asr:
         *,
         segment_hints: Sequence[tuple[float, float]] | None = None,
     ) -> AsrResult:
+        bounded = self._bounded_hints(segment_hints or ())
         source = (
             "pyannote-exclusive-speaker-turns"
-            if segment_hints
+            if bounded
             else "silero-vad-speech-bounds"
         )
         slices = (
-            self._iter_hint_slices(Path(audio_path), segment_hints)
-            if segment_hints
+            self._iter_hint_slices(Path(audio_path), bounded)
+            if bounded
             else self._iter_vad_slices(Path(audio_path))
         )
         segments: list[AsrSegment] = []
         decoded_count = 0
+        rejected_count = 0
         batch: list[_SpeechSlice] = []
         last_report = time.monotonic()
         for speech_slice in slices:
+            if _lacks_speech_signal(speech_slice.samples):
+                rejected_count += 1
+                continue
             batch.append(speech_slice)
             if len(batch) < self.batch_size:
                 continue
@@ -659,6 +689,7 @@ class SherpaQwen3Asr:
         if progress:
             progress(
                 f"Qwen3-ASR CPU completed {decoded_count} speech regions; "
+                f"skipped {rejected_count} silent or steady regions; "
                 "timestamps are source-region bounds"
             )
         text = " ".join(value.text for value in segments if value.text).strip()
@@ -682,6 +713,7 @@ class SherpaQwen3Asr:
                 "timestamp_source": source,
                 "word_timestamps": False,
                 "decoded_speech_regions": decoded_count,
+                "low_signal_regions_skipped": rejected_count,
                 "decoder_execution_probe": decoder_probe,
                 "max_segment_seconds": self.MAX_SEGMENT_SECONDS,
                 "minimum_diarization_region_seconds": QWEN3_ASR_MIN_HINT_SECONDS,
@@ -816,7 +848,7 @@ class SherpaQwen3Asr:
     def _iter_hint_slices(
         self,
         audio_path: Path,
-        hints: Sequence[tuple[float, float]],
+        bounded: Sequence[tuple[int, int]],
     ) -> Iterator[_SpeechSlice]:
         try:
             import numpy as np
@@ -824,10 +856,6 @@ class SherpaQwen3Asr:
             raise AsrDependencyError(
                 "NumPy is required for Qwen3-ASR segment extraction."
             ) from exc
-        bounded = self._bounded_hints(hints)
-        if not bounded:
-            yield from self._iter_vad_slices(audio_path)
-            return
         next_index = 0
         active: list[tuple[int, int, list[Any]]] = []
         for block_start, samples in self._iter_pcm_blocks(audio_path):

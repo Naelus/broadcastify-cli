@@ -56,9 +56,14 @@ Longer or unbounded inputs keep the sequential path. A verified NAS result
 skips local speaker inference altogether.
 
 The optional Qwen3-ASR 0.6B INT8 profile is fast on CPU but has no token-level
-timestamps in the tested sherpa export. It inherits Community-1 turns or Silero
-speech-region bounds and never fabricates word timing. It remains a preview
-because retained radio showed critical-word drift despite strong throughput.
+timestamps in the tested sherpa export. It inherits usable speaker turns or,
+when none survive duration checks, records Silero speech-region bounds instead.
+It never fabricates word timing. For new previews the decoder skips silence
+and steady carriers by measuring relative changes in energy, not by imposing
+a loudness cutoff on quiet speech. The skipped count is in the ASR metadata.
+This is not a general speech detector: changing noise can still produce words,
+and unusually steady speech can be skipped. Check the recording for important
+details. Existing transcripts and the default Whisper path are unchanged.
 
 See [the model decision](../decisions/model-stack.md) and
 [hardware backends](../hardware-backends.md).
