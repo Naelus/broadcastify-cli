@@ -127,6 +127,27 @@ def _evidence_keywords(value: object) -> set[str]:
     }
 
 
+def rapid_word_loop(text: str, seconds: float) -> bool:
+    """Only an exact cycle at an implausible rate, not repeated radio traffic."""
+    if len(text) < 22 or not math.isfinite(seconds) or seconds < 0:
+        return False
+    tokens = re.findall(r"\w+", text.casefold())
+    n = len(tokens)
+    if n < max(12, 8 * seconds):
+        return False
+    # The decoder can repeat an entire sentence, not just a short phrase.
+    return any(tokens[size:] == tokens[:-size] for size in range(1, min(24, n // 4) + 1))
+
+
+def loop_citation(segment: Mapping[str, Any]) -> bool:
+    """Missing timing is not proof that speech was too fast."""
+    try:
+        seconds = float(segment["end_seconds"]) - float(segment["start_seconds"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return rapid_word_loop(str(segment.get("text") or segment.get("quote") or ""), seconds)
+
+
 def select_incident_evidence_window(
     incident: Mapping[str, Any],
     *,
@@ -145,7 +166,7 @@ def select_incident_evidence_window(
 
     evidence: list[tuple[float, float, str]] = []
     for raw in incident.get("evidence", []):
-        if not isinstance(raw, Mapping):
+        if not isinstance(raw, Mapping) or loop_citation(raw):
             continue
         try:
             start = max(0.0, float(raw.get("start_seconds", 0.0)))

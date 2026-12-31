@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import requests
 
 from .analysis_clients import AnalysisClient, IncidentOutputLimit, OpenAICompatibleClient
+from .audio import loop_citation
 from .storage import AnalysisStore
 
 
@@ -3287,6 +3288,8 @@ def _range_pattern_evidence(
     incidents: Sequence[Mapping[str, Any]],
     timelines: _Timelines | None = None,
     analyzed_dates: Sequence[str] | None = None,
+    *,
+    screened: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Build deterministic aggregate evidence for whole-range pattern questions."""
 
@@ -3325,12 +3328,13 @@ def _range_pattern_evidence(
     incident_values = [dict(value) for value in incidents]
     if analyzed_dates is None:
         analyzed_dates = sorted({str(row["archive_date"]) for row in incident_values})
+    total_label = "reports after excluding unsupported repetitions" if screened else "current extracted incidents"
     add_record(
         "total",
-        "current extracted incidents",
+        total_label,
         len(incident_values),
         incident_values,
-        f"total current extracted incidents={len(incident_values)} across "
+        f"total {total_label}={len(incident_values)} across "
         f"{len(analyzed_dates)} analyzed day(s)",
     )
 
@@ -3516,12 +3520,35 @@ def local_report_counts(
         lines.append(f"{description} [P{i}]")
     answer = "\n".join(lines)
     store.save_qa(feed_id, start_date, end_date, question, answer, records, "local-report-counts")
-    limitations = ["Counts reflect extracted radio reports, not confirmed events. Feeds may omit or delay traffic."]
+    limitations = [
+        "Counts include all extracted reports, even those with weak citations. "
+        "They are not confirmed events. Feeds may omit or delay traffic."
+    ]
     if len(dates) < coverage["requested_day_count"]:
         limitations.append("Unanalyzed days are excluded, not counted as quiet. Analyzed dates: "
                            + _coverage_ranges_text(coverage, "analyzed_ranges", "analyzed_dates") + ".")
     return {"answer": answer, "evidence_ids": [r["evidence_id"] for r in records],
             "limitations": limitations, "retrieved": [], "patterns": records, "coverage": coverage}
+
+
+def report_for_question(report: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the original report; only cite times still supported after screening."""
+    citations = [item for item in report.get("evidence") or [] if isinstance(item, dict)]
+    kept = [item for item in citations if not loop_citation(item)]
+    if len(kept) == len(citations):
+        return report
+    if not kept or not incident_claim_has_evidence_support(
+        report.get("title"), report.get("summary"), report.get("location"), report.get("attributes"), kept,
+    ):
+        return None
+    try:
+        start = min(float(c["start_seconds"]) for c in kept)
+        end = max(float(c["end_seconds"]) for c in kept)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(start) and math.isfinite(end) and 0 <= start <= end):
+        return None
+    return dict(report, evidence=kept, start_seconds=start, end_seconds=end)
 
 
 class RangeQuestionAnswerer:
@@ -3620,6 +3647,7 @@ class RangeQuestionAnswerer:
                     feed_id, start_date, end_date, retrieval_query,
                     limit=candidate_limit, archive_dates=allowed_evidence_dates,
                 )
+            evidence, filtered_passages = self.store.question_passages(evidence)
             if coverage is not None and len(question_ready_dates) > 1:
                 diverse: list[dict[str, Any]] = []
                 overflow: list[dict[str, Any]] = []
@@ -3634,13 +3662,15 @@ class RangeQuestionAnswerer:
                 evidence = (diverse + overflow)[:final_limit]
             else:
                 evidence = evidence[:final_limit]
-            incidents = self.store.get_incidents(
+            reports = self.store.get_incidents(
                 feed_id,
                 start_date,
                 end_date,
                 prompt_version=PROMPT_VERSION,
                 archive_dates=allowed_incident_dates,
             )
+            incidents = [value for report in reports if (value := report_for_question(report)) is not None]
+            omitted = len(reports) - len(incidents)
             # Legacy imports have no stored timeline. Do not map their offsets
             # through a manifest that newer audio may have replaced.
             pending_dates = set(coverage_value.get("evidence_update_dates", []))
@@ -3649,7 +3679,7 @@ class RangeQuestionAnswerer:
                     record["manifest_path"] = None
             timelines: _Timelines = {}
             pattern_lines, pattern_records = _range_pattern_evidence(
-                incidents, timelines, allowed_incident_dates,
+                incidents, timelines, allowed_incident_dates, screened=bool(omitted),
             )
             evidence_lines = []
             evidence_records = []
@@ -3704,6 +3734,17 @@ class RangeQuestionAnswerer:
                 f"{value['event_type']}: {value['summary']}"
                 for value in representative_incidents
             ]
+        warning = ""
+        if filtered_passages or omitted:
+            warning = "Suspected transcription loops were excluded. Check the original audio."
+            if omitted:
+                warning += (f" Reports excluded for insufficient remaining support: {omitted}. "
+                            "This does not mean no activity occurred.")
+        if warning and not evidence and not incidents:
+            answer = "No usable evidence remained for this question. Check the original audio."
+            self.store.save_qa(feed_id, start_date, end_date, question, answer, [], "local-evidence-check")
+            return {"answer": answer, "evidence_ids": [], "limitations": [warning],
+                    "retrieved": [], "patterns": [], "coverage": coverage_value}
         conversation_lines = [
             f"{value['role'].upper()}: {value['content']}"
             for value in conversation
@@ -3729,6 +3770,7 @@ class RangeQuestionAnswerer:
         )
         header = (
             f"Feed: {feed_id}\nRange: {start_date} through {end_date}\n"
+            + (warning + "\n" if warning else "")
             + (
                 "LOCAL COVERAGE (authoritative):\n"
                 + str(coverage_value.get("summary") or "")
@@ -3825,6 +3867,8 @@ class RangeQuestionAnswerer:
         ]
         if citation_limitation:
             limitations.insert(0, citation_limitation)
+        if warning:
+            limitations.append(warning)
         if limited:
             limitations.append(
                 "The question used a sample of individual records to fit the model context. "

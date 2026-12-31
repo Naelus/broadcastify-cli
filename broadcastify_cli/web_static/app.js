@@ -1050,7 +1050,9 @@ async function refreshActivity() {
       + "Missing coverage does not mean no activity occurred.";
     byId("activityList").innerHTML = report.items.length ? report.items.map(item => `<article class="incident-card">
       <div class="incident-title"><div><h3>${html(item.title)}</h3><div class="incident-meta">${html(words(item.change_kind))} · ${html(item.archive_date)} · ${html(item.archive_time)} · ${html(words(item.event_type))}${item.location ? ` · ${html(item.location)}` : ""} · I${item.id}${item.evidence_update_pending ? " · evidence refresh pending" : ""}</div></div><span class="priority${item.priority >= 4 ? " high" : ""}">P${item.priority}</span></div>
-      <p>${html(item.summary)}</p><p class="quote">Cited radio: “${html(item.evidence_quote)}”</p>
+      <p>${html(item.summary)}</p>
+      ${item.evidence_warning ? `<p class="notice warning">${html(item.evidence_warning)}</p>` : ""}
+      <p class="quote">Cited radio: “${html(item.evidence_quote)}”</p>
       <button class="button secondary small" type="button" data-action="review-activity" data-feed-id="${html(item.feed_id)}" data-archive-date="${html(item.archive_date)}">Review cited day and exact clips</button>
     </article>`).join("") : '<div class="empty-compact">No unread cited incidents in this range. Check coverage above before interpreting this as a quiet period.</div>';
   } catch (error) {
@@ -1156,7 +1158,9 @@ function incidentMarkup(incidents) {
   const visible = state.incidentExpanded ? ordered : ordered.slice(0, 12);
   return `<div class="incident-list">${visible.map((item) => `<article class="incident-card">
     <div class="incident-title"><div><h3>${html(item.title)}</h3><div class="incident-meta">${clock(item.start_seconds)} · ${html(words(item.event_type))}${item.location ? ` · ${html(item.location)}` : ""} · ${Math.round(item.confidence * 100)}% extraction confidence · I${item.id}</div></div><span class="priority${item.priority >= 4 ? " high" : ""}">P${item.priority}</span></div>
-    <p>${html(item.summary)}</p>${item.quote ? `<p class="quote">“${html(item.quote)}”</p>` : ""}
+    <p>${html(item.summary)}</p>
+    ${item.evidence_warning ? `<p class="notice warning">${html(item.evidence_warning)}</p>` : ""}
+    ${item.quote ? `<p class="quote">“${html(item.quote)}”</p>` : ""}
     <div class="button-row"><button class="button secondary small" data-action="play-incident" data-start="${Number(item.start_seconds)}" ${clipDisabled}>Play cited time</button><button class="button secondary small" data-action="export-incident" data-incident-id="${item.id}" ${clipDisabled}>Prepare exact clip</button></div>
   </article>`).join("")}</div>${ordered.length > 12 ? `<button class="button secondary wide load-more" data-action="toggle-incidents">${state.incidentExpanded ? "Show highest-priority only" : `Show all ${ordered.length} incidents`}</button>` : ""}`;
 }

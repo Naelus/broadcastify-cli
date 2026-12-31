@@ -12,6 +12,24 @@ available width; settings and support prose retain readable form widths.
 The native layout gate checks evidence space utilization as well as scroll
 reachability at compact, wide and tall sizes using isolated sample records.
 
+## Suspected transcription loops
+
+Older speech engines could repeat a short phrase at an implausible speed.
+On both Windows and web, daily review leaves the saved report visible,
+marks affected citations and chooses a remaining quote in the playback
+window. If only a loop remains, listen to the recording. **What changed**
+still requires a playable quote. The original transcript, reports and
+previously saved answers are unchanged.
+
+New questions omit rapid exact repeats from the retrieved passages. A
+mixed passage keeps its other lines and uses their times. When a report
+cites a repeat, Ask checks the claim against the other citations and uses
+only supported reports and their remaining times. The answer explains
+any exclusions. **Report counts by category** still counts *all* saved
+reports on analyzed days. These counts can differ from filtered answers.
+Neither result is a count of confirmed events. The check runs only on
+the selected evidence, without rebuilding the index or requesting audio.
+
 ## What changed
 
 The Review & Ask surface includes a **What changed** view for the selected

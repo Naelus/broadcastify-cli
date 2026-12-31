@@ -13,8 +13,9 @@ from .analysis import (
     format_archive_time,
     normalize_priority,
     redact_public_text,
+    report_for_question,
 )
-from .audio import AudioClipError, extract_audio_clip
+from .audio import AudioClipError, extract_audio_clip, loop_citation, select_incident_evidence_window
 from .storage import AnalysisStore
 
 
@@ -110,6 +111,36 @@ def _public_quote(value: str, *, location: str = "") -> tuple[str, bool]:
     return quote, changed
 
 
+def incident_quote(incident: dict[str, Any]) -> tuple[str, bool, str]:
+    """Show only the playable, redacted part of the saved evidence."""
+    left, right = select_incident_evidence_window(incident)
+    parts: list[str] = []
+    skipped = False
+    for segment in incident.get("evidence") or []:
+        if not isinstance(segment, dict):
+            continue
+        if loop_citation(segment):
+            skipped = True
+            continue
+        try:
+            start = float(segment.get("start_seconds", 0))
+            end = float(segment.get("end_seconds", start))
+        except (TypeError, ValueError):
+            continue
+        text = str(segment.get("text") or segment.get("quote") or "").strip()
+        if text and end >= left and start <= right and text not in parts:
+            parts.append(text)
+    quote, redacted = _public_quote(" ".join(parts))
+    warning = ""
+    if skipped:
+        warning = "Repetitive transcript omitted. Check the audio."
+        if not quote:
+            warning = "No reliable quote: suspected transcription loop. Check the audio."
+        elif report_for_question(incident) is None:
+            warning = "Ask excludes this report. After removing repetition, support is limited. Check the audio."
+    return quote, redacted, warning
+
+
 def _usable_location(value: object) -> bool:
     normalized = re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
     return bool(normalized and normalized not in {"unknown", "not specified", "not stated", "n a", "none"})
@@ -140,7 +171,7 @@ def _evidence_reference(
     segment_indexes: list[int] = []
     source_segment_count = 0
     for raw in value.get("evidence", []):
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or loop_citation(raw):
             continue
         source_segment_count += 1
         try:

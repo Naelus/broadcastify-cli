@@ -84,6 +84,25 @@ several retained events, but used roughly 16 GiB GPU memory and also changed an
 address, omitted a disposition, merged speakers, and hallucinated short noise.
 It remains a research candidate.
 
+## Storage recovery drill (0.4.124)
+
+The installed Windows runtime restored one older timeline (v2) and one
+content-based timeline (v3) from primary NAS storage into isolated scratch.
+Only the original timeline and a temporary index row with the saved hashes
+and redirected local paths were provided. The combined MP3, transcript JSON
+and rendered text for both days matched the intact live files byte-for-byte
+by SHA-256 (six files, 199,065,311 bytes). A second request refused to
+replace the recovered files; their file IDs and write times were unchanged.
+
+In a separate drill, one source block was omitted from each temporary set
+of 7 and 48 originals. Recovery exported only the missing blocks into the
+review area. Both hashes matched the live originals. Repeating the request
+reused the exact exports and left the holes in the test folders untouched.
+No provider request, deletion from the working library or index rebuild
+was needed. This verifies selected-file recovery with a surviving index
+and timeline, **not** restoration after a total loss of both. See the
+[recovery rules](../reference/storage-and-resume.md#archive-care).
+
 ## UI and service validation
 
 The native Windows shell has been exercised at its 1240×900 reference size.

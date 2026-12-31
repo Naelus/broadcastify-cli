@@ -29,7 +29,7 @@ from .asr import (
     normalize_whisper_model_name,
 )
 from .accelerators import find_whisper_cpp, whisper_cpp_backends
-from .audio import configure_ffmpeg_runtime, find_ffmpeg
+from .audio import configure_ffmpeg_runtime, find_ffmpeg, rapid_word_loop as _rapid_word_loop
 from .nas_speech import PreparedSpeakers, optimize_community_embeddings
 from .portable_diarization import (
     COMMUNITY_DIARIZATION_ENGINE,
@@ -238,18 +238,6 @@ def _is_localized_repetition_collapse(text: str) -> bool:
     if len(tokens) < 50:
         return False
     return len(set(tokens)) / len(tokens) <= 0.12
-
-
-def _rapid_word_loop(text: str, seconds: float) -> bool:
-    """Only a short, exact cycle at an implausible rate, not repeated radio traffic."""
-    if len(text) < 22:
-        return False
-    tokens = re.findall(r"\w+", text.casefold())
-    n = len(tokens)
-    if n < max(12, 8 * seconds):
-        return False
-    # The decoder can repeat an entire sentence, not just a short phrase.
-    return any(tokens[size:] == tokens[:-size] for size in range(1, min(24, n // 4) + 1))
 
 
 def transcript_quality_report(texts: Sequence[str]) -> dict[str, object]:

@@ -10,6 +10,7 @@ from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
+from .audio import rapid_word_loop
 from .quota import normalize_account_profile_id
 
 
@@ -1202,6 +1203,17 @@ class AnalysisStore:
         )
 
     @staticmethod
+    def _passage_text(group: list[sqlite3.Row]) -> str:
+        lines = []
+        for row in group:
+            speaker = f" {row['speaker']}:" if row["speaker"] else ""
+            lines.append(
+                f"[{float(row['start_seconds']):.2f}-{float(row['end_seconds']):.2f}]"
+                f"{speaker} {row['text']}"
+            )
+        return "\n".join(lines)
+
+    @staticmethod
     def _create_passages(connection: sqlite3.Connection, day_id: int) -> None:
         rows = connection.execute(
             """
@@ -1227,15 +1239,8 @@ class AnalysisStore:
             "SELECT * FROM passages WHERE day_id=?", (day_id,)
         )}
         for passage_index, group in enumerate(groups):
-            lines = []
-            for row in group:
-                speaker = f" {row['speaker']}:" if row["speaker"] else ""
-                lines.append(
-                    f"[{float(row['start_seconds']):.2f}-{float(row['end_seconds']):.2f}]"
-                    f"{speaker} {row['text']}"
-                )
             values = (float(group[0]["start_seconds"]), float(group[-1]["end_seconds"]),
-                      "\n".join(lines), json.dumps([int(row["id"]) for row in group]))
+                      AnalysisStore._passage_text(group), json.dumps([int(row["id"]) for row in group]))
             old = previous.pop(passage_index, None)
             if old is not None:
                 if values == (old["start_seconds"], old["end_seconds"], old["text"], old["segment_ids_json"]):
@@ -1615,6 +1620,37 @@ class AnalysisStore:
             ),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def question_passages(self, candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+        """Filter only the retrieved rows, inside the caller's evidence snapshot."""
+        ids = [p["id"] for p in candidates if p.get("segment_ids_json")]
+        if not ids:
+            return candidates, 0
+        groups: dict[int, list[sqlite3.Row]] = {}
+        affected: set[int] = set()
+        for row in self.connection.execute(
+            """SELECT p.id AS passage_id, s.start_seconds, s.end_seconds, s.speaker, s.text
+               FROM passages p CROSS JOIN json_each(p.segment_ids_json) j
+               CROSS JOIN transcript_segments s ON s.id=j.value AND s.day_id=p.day_id
+               WHERE p.id IN (SELECT value FROM json_each(?))
+               ORDER BY p.id, j.key""", (json.dumps(ids),)
+        ):
+            key = row["passage_id"]
+            if rapid_word_loop(row["text"], row["end_seconds"] - row["start_seconds"]):
+                affected.add(key)
+            else:
+                groups.setdefault(key, []).append(row)
+        if not affected:
+            return candidates, 0
+        result = []
+        for p in candidates:
+            if p["id"] not in affected:
+                result.append(p)
+            elif kept := groups.get(p["id"]):
+                result.append(dict(p, text=self._passage_text(kept),
+                                   start_seconds=kept[0]["start_seconds"],
+                                   end_seconds=kept[-1]["end_seconds"]))
+        return result, len(affected)
 
     def replace_incidents(
         self,

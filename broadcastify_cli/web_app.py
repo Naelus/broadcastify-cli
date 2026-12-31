@@ -43,9 +43,9 @@ from .analysis import (
 from .area_watch import (
     AREA_PROMPT_VERSION,
     _public_quote,
+    incident_quote,
     current_area_story_source_fingerprint,
 )
-from .audio import select_incident_evidence_window
 from .credential_store import CredentialStoreError, EncryptedCredentialStore
 from . import nas_speech
 from .lan_sync import (
@@ -2308,28 +2308,7 @@ def _library_payload(state: WebAppState) -> dict[str, Any]:
 
 
 def _compact_incident(value: dict[str, Any]) -> dict[str, Any]:
-    evidence = list(value.get("evidence") or [])
-    quote_parts: list[str] = []
-    evidence_start, evidence_end = select_incident_evidence_window(value)
-    for item in evidence:
-        if isinstance(item, dict):
-            try:
-                segment_start = float(item.get("start_seconds", 0.0))
-                segment_end = float(item.get("end_seconds", segment_start))
-            except (TypeError, ValueError):
-                continue
-            text = str(item.get("text") or item.get("quote") or "").strip()
-            if (
-                text
-                and segment_end >= evidence_start
-                and segment_start <= evidence_end
-                and text not in quote_parts
-            ):
-                quote_parts.append(text)
-    quote_text, quote_redacted = _public_quote(
-        " ".join(quote_parts),
-        location=str(value.get("location") or ""),
-    )
+    quote_text, quote_redacted, warning = incident_quote(value)
     return {
         "id": int(value["id"]),
         "event_type": str(value.get("event_type") or "other"),
@@ -2342,6 +2321,7 @@ def _compact_incident(value: dict[str, Any]) -> dict[str, Any]:
         "end_seconds": float(value.get("end_seconds") or 0),
         "quote": quote_text,
         "quote_redacted": quote_redacted,
+        **({"evidence_warning": warning} if warning else {}),
     }
 
 

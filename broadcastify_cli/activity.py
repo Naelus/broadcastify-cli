@@ -8,8 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .analysis import PROMPT_VERSION, format_archive_time
-from .area_watch import _public_quote
-from .audio import select_incident_evidence_window
+from .area_watch import incident_quote
 from .library import scan_local_library
 from .storage import AnalysisStore
 
@@ -54,20 +53,7 @@ def _saved_activity(
         day = days[str(raw["archive_date"])]
         if day.get("evidence_update_pending"):
             raw["manifest_path"] = None
-        evidence_start, evidence_end = select_incident_evidence_window(raw)
-        quotes = []
-        for segment in raw.get("evidence") or []:
-            if not isinstance(segment, dict):
-                continue
-            try:
-                left = float(segment.get("start_seconds", 0))
-                right = float(segment.get("end_seconds", left))
-            except (TypeError, ValueError):
-                continue
-            text = str(segment.get("text") or segment.get("quote") or "").strip()
-            if text and right >= evidence_start and left <= evidence_end and text not in quotes:
-                quotes.append(text)
-        quote, _ = _public_quote(" ".join(quotes), location=str(raw.get("location") or ""))
+        quote, _, warning = incident_quote(raw)
         if not quote:
             continue  # This is a cited view, not a list of unsupported extractions.
         item = {key: raw.get(key) for key in (
@@ -76,6 +62,7 @@ def _saved_activity(
         )}
         item.update(
             evidence_quote=quote,
+            **({"evidence_warning": warning} if warning else {}),
             archive_time=format_archive_time(raw, float(raw["start_seconds"])),
             evidence_update_pending=bool(day.get("evidence_update_pending")),
         )

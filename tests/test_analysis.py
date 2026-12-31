@@ -230,6 +230,55 @@ def test_vector_ranking_refills_stale_hits_and_respects_day_scope(tmp_path: Path
         assert [r["id"] for r in results] == [p["id"] for p in passages[-2:]]
 
 
+def test_saved_loop_cannot_anchor_a_quote_or_support_an_answer(tmp_path: Path) -> None:
+    from broadcastify_cli.web_app import _compact_incident
+
+    day = date(2026, 1, 1)
+    loop = ("dispatch phantom beacon " * 5).strip()
+    real = "Dispatch sent the rescue truck."
+    transcript = tmp_path / "old.json"
+    bad = {"start_seconds": 1, "end_seconds": 2, "text": loop}
+    good = {"start_seconds": 140, "end_seconds": 143, "text": real}
+
+    class Model:
+        model = "offline"
+
+        def chat_json(self, *, user, **_):
+            assert real in user and "phantom" not in user.lower()
+            return {"answer": "Dispatch sent the rescue truck [E1]."}
+
+    with AnalysisStore(tmp_path / "test.sqlite3") as store:
+        for mixed in (False, True):
+            segments = [bad, good] if mixed else [bad]
+            transcript.write_text(json.dumps({"segments": [
+                dict(start=s["start_seconds"], end=s["end_seconds"], text=s["text"]) for s in segments
+            ]}), encoding="utf-8")
+            imported = store.import_transcript("90001", day, transcript)
+            reports = [{
+                "fingerprint": "old", "event_type": "other", "title": "Phantom beacon",
+                "summary": "A phantom beacon was reported.", "start_seconds": 1, "end_seconds": 2,
+                "priority": 1, "confidence": 0.8, "evidence": segments,
+            }]
+            if mixed:
+                reports.append(dict(reports[0], fingerprint="supported", title="Rescue truck", summary=real))
+            ids = store.replace_incidents(imported.day_id, reports, model="offline", prompt_version=PROMPT_VERSION)
+            report = store.get_incident(ids[0])
+            card = _compact_incident(report)
+            assert card["quote"] == (real if mixed else "")
+            assert "audio" in card["evidence_warning"]
+            result = RangeQuestionAnswerer(store, Model()).ask("90001", day, day, "dispatch")
+            if mixed:
+                assert result["evidence_ids"] == ["E1"]
+                assert result["retrieved"][0]["start_seconds"] == 140
+                assert "phantom" not in result["retrieved"][0]["text"]
+                assert result["patterns"][0]["count"] == 1
+                assert result["patterns"][0]["incident_ids"] == [ids[1]]
+            else:
+                assert not result["retrieved"] and not result["evidence_ids"]
+                assert "audio" in result["answer"]
+            assert loop in store.search_passages("90001", day, day, "dispatch")[0]["text"]
+
+
 def test_oversized_question_keeps_whole_citations_and_zero_event_day(tmp_path: Path) -> None:
     day = date(2026, 1, 1)
 

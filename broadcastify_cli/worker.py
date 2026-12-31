@@ -73,7 +73,7 @@ from .portable_diarization import (
 from .area_watch import (
     AREA_PROMPT_VERSION,
     AreaStoryAnalyzer,
-    _public_quote,
+    incident_quote,
     current_area_story_source_fingerprint,
 )
 from .area_acquisition import AreaAcquisitionRunner
@@ -1732,28 +1732,7 @@ def _day_report(store: AnalysisStore, feed_id: str, archive_date: date) -> dict[
     for stored in stored_incidents:
         if state["evidence_update_pending"]:
             stored["manifest_path"] = None
-        evidence_start, evidence_end = select_incident_evidence_window(stored)
-        quote_parts = []
-        for raw in stored.get("evidence", []):
-            if not isinstance(raw, dict):
-                continue
-            try:
-                segment_start = float(raw.get("start_seconds", 0.0))
-                segment_end = float(raw.get("end_seconds", segment_start))
-            except (TypeError, ValueError):
-                continue
-            text = str(raw.get("text") or "").strip()
-            if (
-                text
-                and segment_end >= evidence_start
-                and segment_start <= evidence_end
-                and text not in quote_parts
-            ):
-                quote_parts.append(text)
-        evidence_quote, _ = _public_quote(
-            " ".join(quote_parts),
-            location=str(stored.get("location") or ""),
-        )
+        evidence_quote, _, warning = incident_quote(stored)
         # Keep the routine list/report response compact. Raw transcript evidence
         # stays in the local database; only the redacted exact-clip quote crosses
         # the viewer boundary.
@@ -1769,6 +1748,7 @@ def _day_report(store: AnalysisStore, feed_id: str, archive_date: date) -> dict[
                 "start_seconds": stored["start_seconds"],
                 "end_seconds": stored["end_seconds"],
                 "evidence_quote": evidence_quote,
+                **({"evidence_warning": warning} if warning else {}),
                 "archive_time": format_archive_time(
                     stored, float(stored["start_seconds"])
                 ),

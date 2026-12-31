@@ -1665,14 +1665,18 @@ public sealed record IncidentRecord
     [JsonPropertyName("evidence_quote")]
     public string EvidenceQuote { get; init; } = "";
 
+    [JsonPropertyName("evidence_warning")]
+    public string EvidenceWarning { get; init; } = "";
+
     public string TypeAndPriority => $"P{Priority} · {EventType.Replace('_', ' ')}";
     public string TimeAndLocation => string.IsNullOrWhiteSpace(Location)
         ? ArchiveTime
         : $"{ArchiveTime} · {Location}";
     public string ConfidenceSummary => $"{Confidence:P0} extraction confidence · I{Id}";
     public string EvidenceQuoteDisplay => string.IsNullOrWhiteSpace(EvidenceQuote)
-        ? ""
-        : $"Cited radio: “{EvidenceQuote}”";
+        ? EvidenceWarning
+        : (string.IsNullOrEmpty(EvidenceWarning) ? "" : EvidenceWarning + "\n")
+            + $"Cited radio: “{EvidenceQuote}”";
 }
 
 public sealed record ActivityCoverage
