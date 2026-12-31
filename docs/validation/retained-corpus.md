@@ -134,6 +134,47 @@ All four result files also matched for each of six recent days after
 both schedules ran. Receipts prove what the primary accepted at the
 time, not that an offline backup will survive later damage.
 
+### Direct primary-storage check (0.4.128)
+
+The paired indexes matched by content across 488 indexed days: 1,160,515
+timed transcript segments with speaker labels, 89,004 passages and as many
+embedding vectors, 21,209 incident records, 488 daily summaries and 6,290
+current analysis checkpoints. The comparison used incident fingerprints
+for summary references, not machine-specific SQLite IDs. It excludes
+local settings, superseded checkpoints and question history.
+
+Each host then hashed its own files in read-only batches. All 25,035
+files (158.49 GiB per host) matched by archive key, name, size and SHA-256:
+23,083 original blocks and 488 each of combined MP3s, timeline manifests,
+transcript JSON and rendered text. Recording and JSON digests also matched
+the local indexes. The scope was the 488 indexed days, not unrelated files
+or obsolete revisions. Current originals may precede the next scheduled
+analysis, and unavailable source dates aren't indexed days.
+
+With primary storage mounted read-only and networking disabled, the NAS
+image rebuilt a blank index from two retained recordings, manifests,
+transcripts and **NAS-resident** analysis records. Together the v2 and v3
+cases recovered 30 incidents, 147 passages, 147 embeddings and 14 checkpoints.
+Replaying the imports preserved the results. SQLite integrity and
+foreign-key checks passed. This exercises the local restore path, not
+disaster recovery after loss of the storage pool.
+
+### Day export cost
+
+The prior export joined all passage embeddings to find one day's vectors.
+Starting from that day's passages keeps the lookup local. On a 161-vector
+day the Windows query went from 74.18 to 0.66 ms and the NAS query from
+61.13 to 0.57 ms. Both went from roughly 624,500 to 4,800 SQLite operations
+(sampled every 100 operations). These are read-only query measurements,
+not whole-sync timings.
+
+Keeping the prior embedding key order preserved every acknowledged digest.
+Re-exporting the 428 published revisions and checking their hashes took
+2.05 s on Windows. A separate comparison of **all 488** fresh exports
+against the actual, hash-verified NAS records found an exact version for
+each day, including the 60 without receipts. Multiple versions can refer
+to the same audio and transcript; older records were preserved.
+
 ## Windows local report server (0.4.126)
 
 The Windows x64 package pins the [upstream Vulkan build](https://github.com/ggml-org/llama.cpp/releases/tag/b9982).

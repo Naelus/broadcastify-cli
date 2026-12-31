@@ -153,3 +153,11 @@ the old count reverting on a Jobs update and verified that a late poll
 could no longer overwrite a newer Library view. An older 0.4.124 follower
 still returned matching 30-day reports through the new master, but needs
 an update to request the smaller responses.
+
+After upgrading the paired web and speaker services together, the live
+web client served the released polling script. Two workflow responses
+were 1,153 bytes each and took 0.45 and 0.42 s through the follower.
+Only the observation time differed from Windows. Both 30-day activity
+queries matched the master, including times and citations. Two older
+unavailable rows and two current refreshes were distinct from missing
+replicas. The follower remained primary storage, not a second scheduler.
