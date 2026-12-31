@@ -62,6 +62,43 @@ def test_overlaps_restore_the_original_stream_despite_rounded_clocks(tmp_path: P
     manifest = out.with_suffix(".manifest.json")
     assert archive_datetime_for_offset(manifest, 128).strftime("%H:%M:%S") == "00:02:08"
 
+    # The same three blocks in a legacy library were cut by the minute.
+    # The preview must recover the unsplit stream without touching saved work.
+    from broadcastify_cli.archive_health import inspect_day, inventory, audit_legacy
+    library = tmp_path / "retained"
+    folder = library / "90001" / "20260712"
+    folder.mkdir(parents=True)
+    for path in sources:
+        (folder / path.name).write_bytes(path.read_bytes())
+    legacy = json.loads(manifest.read_bytes())
+    legacy["timeline_version"] = 2
+    for index, row in enumerate(legacy["sources"]):
+        row["combined_start_seconds"] = index * 60
+        if index < 2:
+            row.update(trimmed_duration_seconds=60, duration_source="archive_interval")
+    (folder / manifest.name).write_text(json.dumps(legacy), encoding="utf-8")
+    (folder / out.name).write_bytes(b"retained original")
+    report = inspect_day(library, "90001", day, preview=True)
+    assert report["short_seconds"] == pytest.approx(2560 * 576 / 22050 - 60, abs=.01)
+    assert report["repeat_seconds"] == pytest.approx(60 - 1880 * 576 / 22050, abs=.01)
+    assert (Path(report["preview"]) / out.name).read_bytes() == original
+    assert report["decode"] == "clean"
+    assert inspect_day(library, "90001", day, preview=True)["preview"] == report["preview"]
+    preview_timeline = Path(report["preview"]) / manifest.name
+    preview_timeline.write_bytes(b"changed by reviewer")
+    with pytest.raises(ValueError, match="different preview"):
+        inspect_day(library, "90001", day, preview=True)
+    assert preview_timeline.read_bytes() == b"changed by reviewer"
+    assert (folder / out.name).read_bytes() == b"retained original"
+    assert json.loads((folder / manifest.name).read_bytes()) == legacy
+    overview = inventory(library)
+    audit_legacy(library, overview, lambda *_: None)
+    assert overview["audited"] == 1 and overview["differences"] == 2
+    assert overview["days"][0]["difference_seconds"] == pytest.approx((2560 - 1880) * 576 / 22050, abs=.1)
+    (folder / sources[0].name).write_bytes(original[:a + 23005])
+    with pytest.raises(ValueError, match="changed size"):
+        inspect_day(library, "90001", day, preview=True)
+
     # An unrelated replacement cannot reuse the old stream or its word times.
     sources[1].write_bytes(original[boundaries[4900]:boundaries[6600]])
     combine_mp3_files(tmp_path, "90001", day, source_files=sources)

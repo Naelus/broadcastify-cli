@@ -521,6 +521,45 @@
                                 <InfoBar x:Name="SystemActivityInfoBar" IsOpen="True" IsClosable="False"
                                          Severity="Informational" Title="Checking coordinated work"
                                          Message="The app is reading non-secret state from this Windows master's local coordinator." />
+                                <Expander x:Name="ArchiveCarePanel" Header="Archive care" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                    <StackPanel Spacing="10">
+                                        <TextBlock Text="Review old recording joins, NAS copies and disk usage. Checks run only on request. Nothing is deleted or replaced." TextWrapping="Wrap" />
+                                        <ContentControl x:Name="CareControls" HorizontalContentAlignment="Stretch">
+                                          <StackPanel Spacing="8">
+                                            <ComboBox x:Name="CareRetention" Header="Local storage estimate" SelectedIndex="1" HorizontalAlignment="Stretch">
+                                                <ComboBoxItem Content="Keep 7 days" Tag="7" />
+                                                <ComboBoxItem Content="Keep 30 days" Tag="30" />
+                                                <ComboBoxItem Content="Keep 90 days" Tag="90" />
+                                            </ComboBox>
+                                            <Button Content="Check library" Tag="inventory" Click="ArchiveCare_Click" />
+                                            <TextBlock x:Name="CareSummary" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                            <Button x:Name="CareAudit" Content="Check all older joins" Visibility="Collapsed" Tag="audit" Click="ArchiveCare_Click" />
+                                            <TextBlock x:Name="CareAuditHint" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap" />
+                                            <ComboBox x:Name="CareDay" Header="Recording to inspect" HorizontalAlignment="Stretch"
+                                                      SelectionChanged="CareDay_SelectionChanged" />
+                                            <StackPanel x:Name="CareActions" Spacing="8" Visibility="Collapsed">
+                                                <Button Content="Check audio joins" Tag="inspect" Click="ArchiveCare_Click" />
+                                                <Button Content="Compare originals with NAS" Tag="compare" Click="ArchiveCare_Click" />
+                                                <Button x:Name="CarePreview" Content="Build corrected preview" Tag="preview" Click="ArchiveCare_Click" Visibility="Collapsed" />
+                                                <Button x:Name="CareRecover" Content="Get missing originals from NAS" Tag="recover" Click="ArchiveCare_Click" Visibility="Collapsed" />
+                                                <TextBlock Text="Previews and recovery copies stay in .archive-review, outside the live days. No transcripts or reports are changed." TextWrapping="Wrap" FontSize="12" />
+                                            </StackPanel>
+                                          </StackPanel>
+                                        </ContentControl>
+                                        <TextBlock x:Name="CareResult" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                        <Button x:Name="CareStop" Content="Stop checking" Visibility="Collapsed" Click="CareStop_Click" />
+                                        <Button x:Name="CareOpen" Content="Open review folder" Visibility="Collapsed" Click="CareOpen_Click" />
+                                    </StackPanel>
+                                </Expander>
+                                <Expander x:Name="AlertsPanel" Header="Operational alerts" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock Text="Failures, jobs without progress, requested catch-ups and newly saved reports. Normal quota and source waits stay quiet." TextWrapping="Wrap" />
+                                        <ToggleSwitch x:Name="OperationAlertToggle" Header="Windows notifications" />
+                                        <CheckBox x:Name="QuietAlertCheck" Content="Quiet from 10 PM to 7 AM" />
+                                        <TextBlock Text="Alerts are local to this account. When enabled they can appear while the window is closed. No feed names, incident details or raw errors are sent to the notification center." TextWrapping="Wrap" FontSize="12" />
+                                        <TextBlock x:Name="NoticeHistory" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                    </StackPanel>
+                                </Expander>
                                 <Border Style="{StaticResource CardBorderStyle}" Padding="18">
                                     <StackPanel Spacing="6">
                                         <TextBlock Text="Archive acquisition" Style="{StaticResource SubtitleTextBlockStyle}" />

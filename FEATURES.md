@@ -1,6 +1,6 @@
 # Feature inventory
 
-Last updated: October 23, 2026
+Last updated: December 31, 2026
 
 Status labels: **Validated**, **Implemented**, **Evaluated**, **Foundation**, or
 **Planned**. Detailed behavior and retained validation evidence belong in
@@ -62,6 +62,16 @@ See [evidence analysis](docs/features/evidence-analysis.md),
 [model providers](docs/model-providers.md).
 
 ## User experience and deployment
+
+**System activity → [Archive care](docs/reference/storage-and-resume.md#archive-care)**
+checks older recording boundaries, ranks days by estimated timing differences
+and projects local storage use on either host. Windows can verify original
+blocks against the primary NAS, recover missing blocks to a separate folder
+and generate a separate, decoded preview. No automatic eviction or reanalysis.
+
+**System activity → Operational alerts** shows recent job problems, requested
+completions and committed reports. Local Windows notifications and in-page
+web alerts are separate opt-ins; neither distributes scanner content.
 
 | Capability | Status | Notes |
 |---|---|---|

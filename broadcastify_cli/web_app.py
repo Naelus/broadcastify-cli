@@ -2598,6 +2598,7 @@ def create_server(
     )
     previews = {}
     preview_lock = threading.Lock()
+    care_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "RadioArchiveLocal/0.3"
@@ -2986,6 +2987,15 @@ def create_server(
 
             self._require_session(write=False)
             query = parse_qs(parsed.query)
+            if parsed.path == "/api/notices":
+                from .operation_notices import notices
+                if state.master_client is not None:
+                    data = state.master_client._master_request("GET", "/api/lan/v1/jobs/notices")
+                    items = data["items"]
+                else:
+                    items = notices(state.jobs.shared, state.database_path)
+                self._json(200, {"items": items})
+                return
             if parsed.path == "/api/system-activity":
                 account_pool = _account_pool_profiles(
                     state.working_dir,
@@ -3378,6 +3388,25 @@ def create_server(
 
         def _post(self) -> None:
             parsed = urlparse(self.path)
+            if parsed.path == "/api/archive-care":
+                from . import archive_health
+                payload = self._body()
+                if not care_lock.acquire(blocking=False):
+                    raise WebRequestError(409, "Another archive inspection is running.")
+                try:
+                    if payload.get("action") == "inventory":
+                        data = archive_health.inventory(state.output_dir, keep_days=int(payload["keep_days"]))
+                    elif payload.get("action") == "inspect":
+                        data = archive_health.inspect_day(state.output_dir, str(payload["feed"]),
+                                                          date.fromisoformat(payload["day"]))
+                    else:
+                        raise WebRequestError(400, "This surface only inspects local archive copies.")
+                except (ValueError, TypeError, OSError, KeyError, RuntimeError) as exc:
+                    raise WebRequestError(400, "Cannot verify this local timeline. Check the recording and original blocks.") from exc
+                finally:
+                    care_lock.release()
+                self._json(200, data)
+                return
             if parsed.path == "/api/preview":
                 self._body()
                 from .web_preview import WebPreview

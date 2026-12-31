@@ -72,8 +72,19 @@ alone did not restart a process that exited nonzero after starting successfully,
 so the host handles that boundary directly. There is no task time limit or
 stored Windows password. The existing login preference migrates automatically;
 the old Run entry is removed to avoid duplicate launches. Normal window close
-still stops catch-up and does not trigger recovery. This is an interactive
-desktop task, so it does not process before sign-in or after sign-out.
+leaves the per-user background worker available. Use its explicit pause or
+quit control to stop processing. This is an interactive desktop task, so it
+does not process before sign-in or after sign-out.
+
+In **System activity → Operational alerts**, enable Windows notifications to
+receive generic local notices about new reports, requested jobs, failures,
+45 minutes without job progress or two consecutive failed connection checks.
+Quiet hours (10 PM–7 AM local time) are on by default. Enabling alerts starts
+with a fresh baseline and does not replay history. System notification delivery
+also depends on Windows settings. The web app's separate **Alerts** choice
+applies only to that browser while the page is open. It uses the Windows job
+history, not an independent schedule. Neither channel forwards clips, names,
+model output, paths or raw error text.
 
 `lifecycle.log` in the working data directory records starts, normal closes and
 managed exceptions independently of the activity log. A start without a prior

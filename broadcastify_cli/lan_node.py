@@ -379,6 +379,23 @@ def create_lan_node_server(
                     {"protocol": LAN_PROTOCOL, "library": library},
                 )
                 return
+            if parsed.path == "/api/lan/v1/jobs/notices":
+                from .operation_notices import notices
+                if job_manager is None:
+                    raise FileNotFoundError
+                storage = None
+                primary = os.getenv("BROADCASTIFY_PRIMARY_URL")
+                if primary and parsed.query == "storage=1" and ipaddress.ip_address(self.client_address[0]).is_loopback:
+                    try:
+                        from .archive_health import _primary
+                        _primary(primary, timeout=1)
+                        storage = True
+                    except (OSError, ValueError, LanSyncError):
+                        storage = False
+                self._json(200, {"protocol": LAN_PROTOCOL,
+                                 "storage": storage,
+                                 "items": notices(job_manager.shared, relay_database_path)})
+                return
             if parsed.path == "/api/lan/v1/jobs/speakers-ready":
                 self._authorize()
                 if job_manager is None or not ipaddress.ip_address(self.client_address[0]).is_loopback:

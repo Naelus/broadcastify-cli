@@ -394,11 +394,10 @@ def _require_ffmpeg() -> str:
     return ffmpeg
 
 
-def _plan_audio(files: list[Path], starts: list[datetime | None]) -> list[_AudioPart]:
-    parts = []
-    ffmpeg = None
+def _source_boundaries(files: list[Path], starts: list[datetime | None]):
+    """One streaming pass, shared by live assembly and read-only historical review."""
     data, frames = _read_source_frames(files[0])
-    for i, path in enumerate(files):
+    for i in range(len(files)):
         following, next_frames = _read_source_frames(files[i + 1]) if i + 1 < len(files) else (b"", 0)
         part = None
         if frames and next_frames and starts[i] and starts[i + 1]:
@@ -406,14 +405,59 @@ def _plan_audio(files: list[Path], starts: list[datetime | None]) -> list[_Audio
             # minute precision cannot establish a safe edit point.
             if 0 < (starts[i + 1] - starts[i]).total_seconds() <= 2700:
                 part = _verified_overlap(data, following)
+        yield part, frames, data
+        data, frames = following, next_frames
+
+
+def _plan_audio(files: list[Path], starts: list[datetime | None]) -> list[_AudioPart]:
+    parts = []
+    ffmpeg = None
+    for path, (part, frames, data) in zip(files, _source_boundaries(files, starts)):
         if part is None and frames:
             part = _AudioPart(frames * _FRAME_SECONDS, "source_frames", len(data))
         if part is None:
             ffmpeg = ffmpeg or _require_ffmpeg()
             part = _AudioPart(_probe_audio_duration(path, ffmpeg), "media_probe")
         parts.append(part)
-        data, frames = following, next_frames
     return parts
+
+
+def compare_archive_cuts(files: list[Path], sources: list[dict]) -> tuple[dict, dict[str, str]]:
+    """Estimate timing differences, not lost speech. Ambiguous joins are never guessed."""
+    import hashlib
+    starts = [archive_start_from_filename(path) for path in files]
+    digests = {}
+    differences = []
+    checked = uncertain = 0
+    for i, (part, frames, data) in enumerate(_source_boundaries(files, starts)):
+        if frames:
+            digests[files[i].name] = hashlib.sha256(data).hexdigest()
+        else:
+            digest = hashlib.sha256()
+            with files[i].open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            digests[files[i].name] = digest.hexdigest()
+        if i + 1 == len(files) or sources[i].get("duration_source") != "archive_interval":
+            continue
+        if part is None:
+            uncertain += 1
+            continue
+        checked += 1
+        # A clock cut beyond EOF cannot have repeated more than the available audio.
+        previous = min(float(sources[i]["trimmed_duration_seconds"]), frames * _FRAME_SECONDS)
+        delta = part.seconds - previous
+        if abs(delta) > _FRAME_SECONDS:
+            differences.append({
+                "after_block": i + 1,
+                "old_end": round(float(sources[i]["combined_start_seconds"]) + previous, 3),
+                "delta_seconds": round(delta, 3),
+            })
+    return {
+        "verified": checked, "uncertain": uncertain, "changes": differences,
+        "short_seconds": round(sum(max(0, row["delta_seconds"]) for row in differences), 2),
+        "repeat_seconds": round(sum(max(0, -row["delta_seconds"]) for row in differences), 2),
+    }, digests
 
 
 def _join_source_stream(files: list[Path], parts: list[_AudioPart], destination: Path) -> None:

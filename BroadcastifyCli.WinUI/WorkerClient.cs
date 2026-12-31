@@ -505,6 +505,22 @@ internal sealed partial class WorkerClient
         return results ?? [];
     }
 
+    internal async Task<JsonElement> ArchiveCareAsync(string root, object request, CancellationToken token,
+        Action<int, int>? progress = null)
+    {
+        JsonElement result = default;
+        await RunWorkerAsync(["-m", "broadcastify_cli.worker", "archive-care", "--output-dir", root],
+            JsonSerializer.Serialize(request), message =>
+            {
+                if (message.TryGetProperty("type", out var type) && type.GetString() == "archive_care")
+                    result = message.GetProperty("result");
+                else if (type.ValueKind == JsonValueKind.String && type.GetString() == "archive_progress")
+                    progress?.Invoke(message.GetProperty("done").GetInt32(), message.GetProperty("total").GetInt32());
+            }, token);
+        return result.ValueKind == JsonValueKind.Object ? result
+            : throw new InvalidOperationException("Archive review returned no result.");
+    }
+
     public async Task<LibraryResponse> ListLibraryAsync(
         string outputDirectory,
         CancellationToken cancellationToken,

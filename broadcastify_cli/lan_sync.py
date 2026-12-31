@@ -4380,7 +4380,7 @@ class LanArchiveSyncClient:
             with session.get(
                 f"{peer}/api/lan/v1/info",
                 headers=self._headers(),
-                timeout=(min(self.connect_timeout, 1.0), 5.0),
+                timeout=(min(self.connect_timeout, 1.0), min(self.read_timeout, 5.0)),
                 allow_redirects=False,
                 stream=True,
             ) as response:

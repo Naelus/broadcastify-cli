@@ -425,7 +425,7 @@ async function api(path, options = {}) {
       return await new Promise(() => {});
     }
   }
-  if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(payload.error || `HTTP ${response.status}`), { status: response.status });
   return payload;
 }
 
@@ -2000,6 +2000,140 @@ byId("menuButton").addEventListener("click", () => {
 byId("sidebarScrim").addEventListener("click", closeNavigation);
 byId("refreshLibraryButton").addEventListener("click", () => refreshBootstrap());
 byId("refreshSystemActivityButton").addEventListener("click", refreshSystemActivity);
+if (PREVIEW_BASE) byId("operationalNotices").hidden = true;
+else {
+  const card = byId("operationalNotices"), history = byId("alertHistory");
+  const enabled = byId("alertEnabled"), quiet = byId("alertQuiet");
+  const key = storageKey("operationalAlerts");
+  let previous = null, busy = false, missed = 0;
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || "{}");
+    enabled.checked = saved.enabled === true;
+    quiet.checked = saved.quiet !== false;
+  } catch { /* Private tabs may not have storage. */ }
+  const canShow = () => {
+    const hour = new Date().getHours();
+    return enabled.checked && (!quiet.checked || (hour >= 7 && hour < 22));
+  };
+  async function readAlerts() {
+    if (busy || (!enabled.checked && !(card.open && byId("view-system").classList.contains("active")))) return;
+    busy = true;
+    try {
+      const { items } = await api("/api/notices");
+      const fresh = items.filter(row => previous && !previous.has(row.key));
+      previous = new Set(items.map(row => row.key));
+      missed = 0;
+      const list = items.slice(0, 8).map(row => {
+        const li = document.createElement("li");
+        li.textContent = new Date(row.at).toLocaleString() +
+          (row.feed ? " · Feed " + row.feed : "") + " · " + row.message;
+        return li;
+      });
+      if (list.length) history.replaceChildren(...list);
+      else history.textContent = "No recent alerts.";
+      if (canShow() && fresh.length) {
+        const issue = fresh.some(row => ["attention", "failure"].includes(row.kind));
+        toast(issue ? "A job needs attention. Check System activity." :
+          "New archive updates. Check System activity.", issue);
+      }
+    } catch {
+      history.textContent = "Windows job history unavailable. Reconnecting…";
+      if (++missed === 2 && canShow()) toast("Windows job history unavailable.", true);
+    } finally { busy = false; }
+  }
+  card.addEventListener("toggle", readAlerts);
+  card.addEventListener("change", () => {
+    try { localStorage.setItem(key, JSON.stringify({ enabled: enabled.checked, quiet: quiet.checked })); }
+    catch { /* The selection still applies to this tab. */ }
+    previous = null;
+    missed = 0;
+    readAlerts();
+  });
+  byId("refreshSystemActivityButton").addEventListener("click", readAlerts);
+  readAlerts();
+  setInterval(readAlerts, 60000);
+}
+if (PREVIEW_BASE) byId("archiveCare").hidden = true;
+byId("careDay").addEventListener("change", () => { byId("careResult").textContent = ""; });
+const careAudit = byId("careAudit"), careStop = byId("careStop");
+let careRows = [], stopAudit = false;
+function showCareDays() {
+  const labels = careRows.map(row => {
+    const label = row.missing ? "Missing originals" : row.skipped ? "Check files"
+      : row.difference !== undefined ? row.difference.toFixed(1) + "s · " + row.uncertain + " uncertain"
+      : row.version === 2 ? "Legacy joins" : row.version === 3 ? "Current format" : row.recent ? "Growing" : "Check files";
+    return new Option(row.day + " · " + row.feed + " · " + label, row.feed + "/" + row.day);
+  });
+  byId("careDay").replaceChildren(...labels);
+}
+careStop.addEventListener("click", () => { stopAudit = true; careStop.disabled = true; });
+for (const action of ["inventory", "inspect", "audit"]) {
+  const inventory = byId("careInventory"), inspect = byId("careInspect");
+  const days = byId("careDay"), keep = byId("careKeep"), notice = byId("careResult");
+  ({ inventory, inspect, audit: careAudit })[action].addEventListener("click", async () => {
+    inventory.disabled = inspect.disabled = days.disabled = keep.disabled = careAudit.disabled = true;
+    notice.textContent = "Checking local recording data…";
+    try {
+      if (action === "audit") {
+        const target = careRows.filter(row => row.version === 2 && !row.recent);
+        stopAudit = careStop.hidden = careStop.disabled = false;
+        let done = 0, skipped = 0, differences = 0, uncertain = 0;
+        for (const row of careRows) {
+          delete row.skipped;
+          delete row.difference;
+        }
+        for (const row of target) {
+          if (stopAudit) break;
+          notice.textContent = "Checking older joins: " + (done + skipped + 1) + " of " + target.length + "…";
+          if (row.missing) { skipped++; continue; }
+          try {
+            const check = await api("/api/archive-care", { method: "POST",
+              body: JSON.stringify({ action: "inspect", day: row.day, feed: row.feed }) });
+            if (check.version !== 2) { skipped++; continue; }
+            row.difference = check.short_seconds + check.repeat_seconds;
+            row.uncertain = check.uncertain;
+            differences += check.changes.length;
+            uncertain += check.uncertain;
+            done++;
+          } catch (error) {
+            if (error.status !== 400) throw error;
+            row.skipped = true;
+            skipped++;
+          }
+        }
+        careRows.sort((a, b) => (b.difference ?? -1) - (a.difference ?? -1));
+        showCareDays();
+        notice.textContent = (stopAudit ? "Stopped. " : "") + done + " days checked; " + skipped +
+          " skipped. " + differences + " differences, " + uncertain + " uncertain joins. Largest time differences first.";
+        return;
+      }
+      const [feed, day] = days.value.split("/");
+      const info = await api("/api/archive-care", {
+        method: "POST", body: JSON.stringify({ action, keep_days: Number(keep.value), feed, day }),
+      });
+      if (action === "inventory") {
+        byId("careSummary").textContent = `${info.days.length} recordings · ${info.legacy} legacy · ${info.needs_review} older days needing a file check. ` +
+          `${(info.outside_bytes / 1073741824).toFixed(2)} GiB of original blocks outside ${info.keep_days} days. Estimate only, not verified space to reclaim.`;
+        careRows = info.days;
+        showCareDays();
+        const bytes = careRows.reduce((n, r) => n + (r.version === 2 && !r.recent ? r.size : 0), 0);
+        careAudit.hidden = !bytes;
+        careAudit.textContent = "Check all older joins · read " + (bytes / 1073741824).toFixed(2) + " GiB here";
+        notice.textContent = days.length ? "Select a day to inspect." : "No recordings found.";
+      } else {
+        notice.textContent = info.version === 2
+          ? `${info.changes.length} differences in ${info.verified} proven joins; ${info.uncertain} uncertain. Estimated ${info.short_seconds}s cut short, ${info.repeat_seconds}s repeated. These are audio estimates, not speech counts.`
+          : "This recording uses the content-based timeline. No legacy clock cuts to inspect.";
+      }
+    } catch (error) {
+      notice.textContent = error.message;
+    } finally {
+      careStop.hidden = true;
+      keep.disabled = inventory.disabled = careAudit.disabled = false;
+      days.disabled = inspect.disabled = !days.length;
+    }
+  });
+}
 byId("librarySearch").addEventListener("input", renderLibrary);
 byId("libraryFilter").addEventListener("change", renderLibrary);
 byId("saveSettingsButton").addEventListener("click", saveSettings);

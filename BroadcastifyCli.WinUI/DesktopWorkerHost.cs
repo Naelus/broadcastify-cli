@@ -28,6 +28,7 @@ internal sealed class DesktopWorkerHost
     private DateTimeOffset _nextCheck;
     private DateTimeOffset _normalCheck;
     private bool _watchSpeakers;
+    private readonly DesktopNotices _notices = new();
 
     internal static async Task<State?> SendAsync(Command command, int timeout = 1500)
     {
@@ -134,6 +135,8 @@ internal sealed class DesktopWorkerHost
                         _turn = Task.Run(() => DispatchAsync(_worker, _cancel.Token));
                     }
                 }
+                if (probe is null && _worker is not null && !_reload)
+                    _notices.Check(_worker, _settings);
                 // Don't advertise the pipe during cold start. A client can time out
                 // before the first accept, leaving a broken instance that cannot
                 // accept another connection. Never reuse an instance after EOF.
@@ -161,6 +164,7 @@ internal sealed class DesktopWorkerHost
             _cancel.Cancel();
             await _turn;
             _cancel.Dispose();
+            await _notices.StopAsync();
             if (_worker is not null) await _worker.ShutdownMasterAsync();
             AppDiagnostics.AppendLifecycle("Background master stopped");
         }
@@ -194,6 +198,7 @@ internal sealed class DesktopWorkerHost
                     || _settings.NasSpeakerEnabled != next.NasSpeakerEnabled;
                 if (_reload && _settings.LanShareEnabled && !next.LanShareEnabled)
                     _cancel.Cancel();
+                if (!_reload) _settings = next;
                 break;
         }
     }

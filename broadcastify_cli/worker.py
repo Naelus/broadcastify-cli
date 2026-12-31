@@ -1527,6 +1527,41 @@ def analysis_days(feed_id: str | None, start_date: date | None = None, end_date:
     return 0
 
 
+def archive_care(output_dir: str, payload: dict[str, Any]) -> int:
+    from . import archive_health
+    from .lan_sync import LanSyncError
+    import requests
+
+    root = Path(output_dir)
+    primary = os.getenv("BROADCASTIFY_PRIMARY_URL", "")
+    action = payload.get("action")
+    if action in ("inventory", "audit"):
+        result = archive_health.inventory(root, primary, int(payload["keep_days"]))
+        if action == "audit":
+            def progress(done, total):
+                if done == 1 or done % 5 == 0 or done == total:
+                    emit({"type": "archive_progress", "done": done, "total": total})
+            archive_health.audit_legacy(root, result, progress)
+    else:
+        feed = str(payload["feed"])
+        day = date.fromisoformat(payload["day"])
+        try:
+            if action == "recover":
+                result = archive_health.recover_missing(root, feed, day, primary)
+            elif action in ("inspect", "compare", "preview"):
+                if action == "compare" and not primary:
+                    raise ValueError("Configure a primary NAS under Settings first.")
+                result = archive_health.inspect_day(
+                    root, feed, day, compare_primary=primary if action == "compare" else "",
+                    preview=action == "preview")
+            else:
+                raise ValueError("Unknown archive care action.")
+        except (requests.RequestException, LanSyncError) as exc:
+            raise ValueError("Could not verify the primary NAS. Check its connection and sharing settings.") from exc
+    emit({"type": "archive_care", "result": result})
+    return 0
+
+
 def library_days(output_dir: str, display: str | None = None) -> int:
     # Only WinUI's display worker sends a prior snapshot over its private pipe.
     cache = LibraryEstimateCache.from_display_snapshot(json.load(sys.stdin)) if display else None
@@ -2289,6 +2324,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("authenticate")
     subparsers.add_parser("quota-status").add_argument("--profile", action="append")
     subparsers.add_parser("coordinated-status")
+    subparsers.add_parser("archive-care").add_argument("--output-dir", required=True)
     managed_status = subparsers.add_parser("managed-runtime-status")
     managed_status.add_argument("--profile", required=True)
     subparsers.add_parser("install-managed-runtime")
@@ -2456,6 +2492,8 @@ def main() -> int:
             return archive_quota_status(arguments.profile)
         if arguments.command == "coordinated-status":
             return coordinated_activity_status(json.load(sys.stdin))
+        if arguments.command == "archive-care":
+            return archive_care(arguments.output_dir, json.load(sys.stdin))
         if arguments.command == "managed-runtime-status":
             return managed_runtime_status_command(arguments.profile)
         if arguments.command == "install-managed-runtime":

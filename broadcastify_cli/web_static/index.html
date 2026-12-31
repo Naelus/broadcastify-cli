@@ -406,6 +406,33 @@
           <div><p class="eyebrow">Coordinated hosts</p><h1 id="systemTitle">System activity</h1><p>Live provider acquisition, model claims, synchronization, account allowances, and schedules across this shared archive pool.</p></div>
           <button class="button secondary" id="refreshSystemActivityButton" type="button">Refresh activity</button>
         </div>
+        <details class="card padded" id="operationalNotices">
+          <summary><strong>Alerts</strong> · Recent Windows jobs and reports</summary>
+          <div class="form-stack compact-top">
+            <label><input type="checkbox" id="alertEnabled"> Show in-page alerts while this tab is open</label>
+            <label><input type="checkbox" id="alertQuiet" checked> Quiet from 10 PM to 7 AM on this device</label>
+            <p>These settings apply only to this browser. Windows notifications are managed in the desktop app.</p>
+            <ul id="alertHistory" aria-live="polite"></ul>
+          </div>
+        </details>
+        <details class="card padded" id="archiveCare">
+          <summary><strong>Archive care</strong> · Check recordings stored on this host</summary>
+          <div class="form-stack compact-top">
+            <p>Inspect local copies only. No downloads, changes or deletions. Use the Windows app to build a corrected preview or check against the primary NAS.</p>
+            <div class="button-row">
+              <label><span>Storage estimate</span><select id="careKeep"><option value="7">Keep 7 days</option><option value="30" selected>Keep 30 days</option><option value="90">Keep 90 days</option></select></label>
+              <button class="button secondary" id="careInventory" type="button">Check library</button>
+            </div>
+            <p id="careSummary" role="status"></p>
+            <div class="button-row">
+              <button class="button secondary" id="careAudit" type="button" hidden>Check all older joins</button>
+              <button class="button secondary" id="careStop" type="button" hidden>Stop after this day</button>
+            </div>
+            <label><span>Recording</span><select id="careDay" disabled><option>Check the library first</option></select></label>
+            <div><button class="button secondary" id="careInspect" type="button" disabled>Check audio joins</button></div>
+            <p id="careResult" role="status"></p>
+          </div>
+        </details>
         <div class="settings-grid settings-grid-focused">
           <div class="card padded">
             <div class="section-heading"><div><h2>Shared acquisition stream</h2><p>Only one globally paced provider stream runs at a time. Peers reuse its completed blocks.</p></div></div>

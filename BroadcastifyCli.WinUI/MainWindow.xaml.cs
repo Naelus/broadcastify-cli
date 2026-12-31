@@ -278,6 +278,7 @@ public sealed partial class MainWindow : Window
             _worker.SetLibraryDirectory(OutputFolderBox.Text);
             if (WorkerClient.IsPreview)
             {
+                ArchiveCarePanel.Visibility = AlertsPanel.Visibility = Visibility.Collapsed;
                 PreviewModeText.Visibility = Visibility.Visible;
                 OpenIsolatedPreviewButton.Visibility = Visibility.Collapsed;
                 PreviewModeText.Text =
@@ -890,6 +891,7 @@ public sealed partial class MainWindow : Window
         }
         _refreshingSystemActivity = true;
         RefreshSystemActivityButton.IsEnabled = false;
+        _ = ShowRecentNoticesAsync();
         try
         {
             using var cancellation = new CancellationTokenSource(
@@ -1294,6 +1296,8 @@ public sealed partial class MainWindow : Window
         LanPeerUrlsBox.Text = settings.LanPeerUrls;
         PrimaryStorageUrlBox.Text = settings.PrimaryStorageUrl;
         NasSpeakerToggle.IsOn = settings.NasSpeakerEnabled;
+        OperationAlertToggle.IsOn = settings.OperationalAlerts;
+        QuietAlertCheck.IsChecked = settings.QuietAlertsAtNight;
         LanShareToggle.IsOn = settings.LanShareEnabled;
         LanSharePortBox.Value = Math.Clamp(settings.LanSharePort, 1024, 65535);
         var savedAnalysisKey = CredentialStore.TryLoadAnalysisKey();
@@ -2103,6 +2107,7 @@ public sealed partial class MainWindow : Window
     {
         AppDiagnostics.AppendLifecycle("window closed; releasing foreground work");
         _windowClosed = true;
+        _auditCancellation?.Cancel();
         _settingsSaveTimer?.Stop();
         _systemActivityTimer?.Stop();
         _pipelineCancellation?.Cancel();
@@ -2169,6 +2174,8 @@ public sealed partial class MainWindow : Window
             LanPeerUrls = LanPeerUrlsBox.Text.Trim(),
             PrimaryStorageUrl = PrimaryStorageUrlBox.Text.Trim(),
             NasSpeakerEnabled = NasSpeakerToggle.IsOn,
+            OperationalAlerts = OperationAlertToggle.IsOn,
+            QuietAlertsAtNight = QuietAlertCheck.IsChecked == true,
             LanShareEnabled = LanShareToggle.IsOn,
             LanSharePort = RequiredInteger(LanSharePortBox.Value, 8766),
             LastAreaProfileName = _lastAreaProfileName,
@@ -2311,6 +2318,7 @@ public sealed partial class MainWindow : Window
                      LanDiscoveryToggle,
                      LanShareToggle,
                      NasSpeakerToggle,
+                     OperationAlertToggle,
                  })
         {
             toggle.Toggled += (_, _) => ScheduleSettingsSave();
@@ -2321,6 +2329,7 @@ public sealed partial class MainWindow : Window
                      DiarizeCheckBox,
                      AnalyzeAfterJobCheckBox,
                      RememberAnalysisApiKeyCheckBox,
+                     QuietAlertCheck,
                  })
         {
             checkBox.Checked += (_, _) => ScheduleSettingsSave();

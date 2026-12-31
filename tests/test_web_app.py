@@ -458,6 +458,11 @@ def test_loopback_web_app_serves_library_transcript_and_media(
         assert response.status == 200
         assert bootstrap["summary"]["day_count"] == 1
         assert bootstrap["days"][0]["feed_name"] == "Example City Public Safety"
+        response, notices = _request(connection, "GET", "/api/notices", cookie=cookie)
+        assert response.status == 200
+        alerts = json.loads(notices)["items"]
+        assert any(a["kind"] == "reports" and "2026-07-12" in a["message"] for a in alerts)
+        assert b"Jordan" not in notices and b"Example City" not in notices
         assert bootstrap["runtime"]["loopback_only"] is True
         assert bootstrap["runtime"]["processing_defaults"] == {}
         assert bootstrap["runtime"]["storage_ready"] is True
@@ -1185,6 +1190,82 @@ def test_web_app_allows_explicit_trusted_lan_binding(tmp_path: Path) -> None:
         thread.join(timeout=3)
 
 
+def test_archive_care_requires_original_proof_and_only_exports_missing_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    from broadcastify_cli.archive_cache import remember_archive_identity, remember_complete_archive_day
+    from broadcastify_cli.archive_health import inventory, recover_missing
+
+    day = date(2026, 7, 12)
+    root, nas = tmp_path / "local", tmp_path / "primary"
+    local = root / "90001" / "20260712"
+    remote = nas / "90001" / "20260712"
+    local.mkdir(parents=True)
+    remote.mkdir(parents=True)
+    names = ["202607120000-111-90001.mp3", "202607120030-112-90001.mp3"]
+    for n, name in enumerate(names):
+        block = remote / name
+        block.write_bytes(b"first" if not n else b"second")
+        remember_archive_identity(remote, "90001", day, str(n + 1), block, listing_prefix=name[:12])
+    (local / names[0]).write_bytes(b"first")
+    (local / "combined_90001_20260712.manifest.json").write_text(json.dumps({
+        "combined_file": "combined_90001_20260712.mp3", "feed_id": "90001",
+        "archive_date": day.isoformat(), "timeline_version": 2,
+        "sources": [dict(source_file=name, combined_start_seconds=i*1800, trimmed_duration_seconds=1800)
+                    for i, name in enumerate(names)],
+    }), encoding="utf-8")
+    monkeypatch.setenv("BROADCASTIFY_LAN_SYNC_KEY", "test-only")
+    (tmp_path / ".env").write_text(
+        "BROADCASTIFY_LAN_SHARING=true\nBROADCASTIFY_LAN_ROLE=follower\n"
+        "BROADCASTIFY_LAN_DISCOVERY_ENABLED=false\nBROADCASTIFY_PRIMARY_STORAGE=true\n"
+        "BROADCASTIFY_LAN_MASTER_URL=http://127.0.0.1:1\nBROADCASTIFY_LAN_SYNC_KEY=test-only\n",
+        encoding="utf-8")
+    server = create_server(nas, nas / "test.sqlite3", port=0, working_dir=tmp_path)
+    server.quiet = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    peer = f"http://127.0.0.1:{server.server_port}"
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    try:
+        # A receipt for a published result alone is not proof of its original blocks.
+        with PipelineSyncStore(root) as journal:
+            seq = journal.record_result("90001", day, "a"*64)
+            assert journal.await_storage_receipt(peer, seq, "90001", day, b"result")
+            assert journal.confirm_storage_receipt(peer, seq, hashlib.sha256(b"result").hexdigest())
+            before = inventory(root, peer)
+            assert before["receipts"] == 1 and before["days"][0]["missing"] == 1
+            assert before["outside_bytes"] == 0
+            journal.record_result("90001", day, "b"*64)
+            assert inventory(root, peer)["receipts"] == 0
+        with pytest.raises(ValueError, match="not proven"):
+            recover_missing(root, "90001", day, peer)
+        assert remember_complete_archive_day(remote, "90001", day, ["1", "2"])
+        recovered = Path(recover_missing(root, "90001", day, peer)["preview"])
+        assert (recovered / names[1]).read_bytes() == b"second"
+        assert not (local / names[1]).exists() and not (recovered / names[0]).exists()
+        assert recover_missing(root, "90001", day, peer)["preview"] == str(recovered)
+        (local / names[0]).write_bytes(b"other")
+        with pytest.raises(ValueError, match="conflict"):
+            recover_missing(root, "90001", day, peer)
+        assert (local / names[0]).read_bytes() == b"other"
+        assert (recovered / names[1]).read_bytes() == b"second"
+        session, _ = _request(conn, "GET", "/")
+        access = dict(cookie=session.getheader("Set-Cookie").split(";", 1)[0],
+                      token=server.state.session_token)
+        route = "/api/archive-care"
+        body = dict(action="inventory", keep_days=30)
+        assert _request(conn, "POST", route, body=body)[0].status == 403
+        response, payload = _request(conn, "POST", route, body=body, **access)
+        assert response.status == 200 and json.loads(payload)["days"][0]["feed"] == "90001"
+        assert _request(conn, "POST", route, body=dict(action="recover"), **access)[0].status == 400
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 def test_follower_web_relays_selected_feed_work_and_saved_intent_to_windows_master(
     tmp_path: Path,
 ) -> None:
@@ -1297,6 +1378,18 @@ def test_follower_web_relays_selected_feed_work_and_saved_intent_to_windows_mast
         assert len(bootstrap["days"]) == 1
         assert bootstrap["days"][0]["result_owner"] == "Windows master"
         assert bootstrap["days"][0]["copy_state"] == "NAS copy syncing"
+        # Only safe, fresh Windows events reach a browser on the follower.
+        from datetime import timezone
+        stamp = datetime.now(timezone.utc).isoformat()
+        master_jobs.shared.save(dict(id="broken", feed_id="90002", status="failed",
+                                     finished_at=stamp, error="private error message"))
+        master_jobs.shared.save(dict(id="automatic", feed_id="90002", status="completed",
+                                     owner="desktop", command="run-scheduled", finished_at=stamp),
+                                {"schedule_owned": True})
+        assert _request(connection, "GET", "/api/notices")[0].status == 403
+        response, payload = _request(connection, "GET", "/api/notices", cookie=cookie)
+        assert response.status == 200 and b"private" not in payload
+        assert [item["kind"] for item in json.loads(payload)["items"]] == ["failure"]
         progress = bootstrap["authoritative_progress"]
         assert len(progress) == 1
         assert progress[0]["feed_id"] == "90002"

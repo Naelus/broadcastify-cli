@@ -1,5 +1,36 @@
 # Storage and resumability
 
+## Archive care
+
+Open **System activity → Archive care → Check library** on the machine holding
+the files. The 7/30/90-day choice estimates original block bytes outside the
+selected window, excluding incomplete or unknown inventories. This is a
+projection, not a cleanup policy or a promise that those bytes can be removed.
+A publication receipt proves a specific revision of the combined recording,
+transcript and analysis. It does not prove that all original blocks are backed up.
+
+- **Check audio joins** compares the old clock cuts with exact overlaps in the
+  source MP3 frames. Estimates count audio, including silence, not lost words.
+  Ambiguous matches are reported separately. **Check all older joins** reads
+  historical originals on this host only, sorts by total absolute difference
+  and can be stopped. It skips today and the prior two days. Neither check
+  runs during ordinary synchronization or fetches from the provider.
+- On Windows, **Compare originals with NAS** verifies the selected day's block
+  hashes against the configured primary. Extra, missing or differing blocks
+  and an absent completion proof are distinct outcomes. **Get missing originals
+  from NAS** requires a matching, complete remote inventory and matching
+  retained blocks. It retrieves only missing files, verifying each transfer.
+- **Build corrected preview** writes a separate recording and timing manifest
+  for an older day with a proven timing difference. The app decodes the entire
+  result and distinguishes a known warning reproduced in a source block.
+  A clean decode does not resolve uncertain joins. Listen before relying on it.
+
+Explicit exports are kept at `<library>/.archive-review/` with a local
+`review.json` record. Repeated requests reuse unchanged verified exports.
+Changed or conflicting copies are left for review. If an export is interrupted,
+review any staging directory there before removing it. Nothing here replaces
+live recordings, adjusts transcript times, runs models, or purges data.
+
 ## Default locations
 
 Repository/development defaults:

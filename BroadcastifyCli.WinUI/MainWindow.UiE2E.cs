@@ -673,6 +673,31 @@ public sealed partial class MainWindow
             Require(SharedText(canceled, "status") == "canceled",
                 "Cancel did not persist against the paused job's original ID.");
 
+            // Use the real worker and isolated library. Exercise delivery decisions
+            // without registering for, or displaying, system notifications in a test.
+            var inventory = await worker.ArchiveCareAsync(libraryRoot,
+                new { action = "inventory", keep_days = 30 }, CancellationToken.None);
+            Require(inventory.GetProperty("days").ValueKind == JsonValueKind.Array,
+                "The packaged worker could not read the archive care inventory.");
+            var alerts = new DesktopNotices();
+            var initialAlerts = await worker.SharedJobsRequestAsync("/notices");
+            var failure = JsonSerializer.SerializeToElement(new
+            {
+                storage = true, items = new[] { new { key = "failure", kind = "failure" } },
+            });
+            Require(alerts.Observe(initialAlerts, true, 10) is null &&
+                    alerts.Observe(failure, true, 10) is not null &&
+                    alerts.Observe(failure, true, 10) is null,
+                "A new failure did not alert exactly once.");
+            var atNight = JsonSerializer.SerializeToElement(new
+            {
+                storage = true, items = new[] { new { key = "report", kind = "reports" } },
+            });
+            Require(alerts.Observe(atNight, true, 23) is null && alerts.Observe(atNight, true, 7) is null &&
+                    alerts.Observe(null, true, 7) is null && alerts.Observe(null, true, 7) is not null &&
+                    alerts.Observe(null, true, 7) is null,
+                "Quiet alerts replayed, or a worker outage did not produce one alert after two misses.");
+
             using (var owner = System.Diagnostics.Process.GetProcessById(host.Pid))
             {
                 Require(await DesktopWorkerHost.SendAsync(DesktopWorkerHost.Command.Quit) is not null,
@@ -697,6 +722,7 @@ public sealed partial class MainWindow
                 ["running_controls"] = new[] { "pause", "cancel" },
                 ["paused_controls"] = new[] { "resume", "cancel" },
                 ["cancel_persisted"] = true,
+                ["non_destructive_inventory_and_alerts"] = true,
                 ["native_full_workflow_eta"] = true,
                 ["current_stage_preserved"] = true,
                 ["stale_eta_hidden"] = true,
